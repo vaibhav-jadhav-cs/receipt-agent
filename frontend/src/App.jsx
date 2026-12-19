@@ -22,6 +22,26 @@ import PriceWatch from "./pages/PriceWatch";
 import Reports from "./pages/Reports";
 import Subscriptions from "./pages/Subscriptions";
 
+const PAGE_TITLES = {
+  dashboard: "Dashboard",
+  insights: "Insights",
+  upload: "Upload",
+  receipts: "Receipts",
+  receiptDetail: "Receipt Detail",
+  reviewQueue: "Review Queue",
+  expenseReview: "Expense Review",
+  expenses: "Expenses",
+  budgets: "Budgets",
+  subscriptions: "Subscriptions",
+  prices: "Price Watch",
+  gst: "GST Summary",
+  warranty: "Warranty Vault",
+  reports: "Monthly Reports",
+  export: "Export",
+  chat: "Chat Assistant",
+  settings: "Settings",
+};
+
 function resolveInitialPage() {
   if (typeof window === "undefined") return "dashboard";
   const params = new URLSearchParams(window.location.search);
@@ -109,7 +129,15 @@ export default function App() {
     if (typeof window !== "undefined" && activePage !== "expenses" && window.location.search) {
       window.history.replaceState(null, "", window.location.pathname);
     }
-  }, [activePage]);
+    if (typeof document !== "undefined") {
+      if (!user) {
+        document.title = "Receipt Agent — Sign In";
+      } else {
+        const label = PAGE_TITLES[activePage] || "Expenses";
+        document.title = `Receipt Agent — ${label}`;
+      }
+    }
+  }, [activePage, user]);
 
   async function handleSignOut() {
     await signOut();

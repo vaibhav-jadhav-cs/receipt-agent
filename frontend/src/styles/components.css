@@ -1356,6 +1356,20 @@ progress {
   }
 }
 
+.alt-chip:hover {
+  filter: brightness(0.96);
+}
+
+.suggestion-chip:hover:not(:disabled) {
+  background: var(--primary);
+  color: var(--on-primary);
+}
+
+.kpi-card:hover,
+.insight-card:hover {
+  border-color: var(--border-strong);
+}
+
 .danger-zone {
   border: 1px solid var(--danger-border);
   background: var(--danger-bg);
