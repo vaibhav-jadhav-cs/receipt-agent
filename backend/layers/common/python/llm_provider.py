@@ -20,6 +20,7 @@ from config import (
     get_gemini_model_id,
     get_llm_provider,
     get_voice_edit_model_id,
+    get_warranty_model_id,
 )
 from utils import redact_sensitive_text
 
@@ -127,6 +128,8 @@ def resolve_provider_and_model(
         return provider, get_chat_model_id()
     if role == "voice_edit":
         return provider, get_voice_edit_model_id()
+    if role == "warranty":
+        return provider, get_warranty_model_id()
     raise ValueError(f"Unknown LLM role '{role}'.")
 
 

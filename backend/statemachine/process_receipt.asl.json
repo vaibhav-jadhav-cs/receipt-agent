@@ -1,5 +1,5 @@
 {
-  "Comment": "Receipt Agent Step 4: Textract -> optional Bedrock vision fallback -> Merge -> Validate -> Categorize -> SaveExpense -> MarkProcessed.",
+  "Comment": "Receipt Agent Step 5+: Textract -> optional vision fallback -> Merge -> Validate -> Categorize -> Enrich -> SaveExpense -> CreateWarrantyItems -> MarkProcessed.",
   "StartAt": "MarkProcessing",
   "States": {
     "MarkProcessing": {
@@ -311,7 +311,7 @@
           "Next": "CategoriseFallbackError"
         }
       ],
-      "Next": "SaveExpense"
+      "Next": "Enrich"
     },
     "CategoriseFallbackError": {
       "Type": "Pass",
@@ -332,6 +332,64 @@
         }
       },
       "ResultPath": "$.categorizeResult",
+      "Next": "Enrich"
+    },
+    "Enrich": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${EnrichFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "bucket.$": "$.bucket",
+          "key.$": "$.key",
+          "contentType.$": "$.contentType",
+          "extraction.$": "$.validateResult.extraction"
+        }
+      },
+      "ResultSelector": {
+        "documentType.$": "$.Payload.documentType",
+        "paymentMethod.$": "$.Payload.paymentMethod",
+        "paymentMethodSource.$": "$.Payload.paymentMethodSource",
+        "warrantyCandidates.$": "$.Payload.warrantyCandidates"
+      },
+      "ResultPath": "$.enrichResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.enrichError",
+          "Next": "EnrichFallbackError"
+        }
+      ],
+      "Next": "SaveExpense"
+    },
+    "EnrichFallbackError": {
+      "Type": "Pass",
+      "Comment": "Enrichment errors never block saving an expense.",
+      "Result": {
+        "documentType": "INVOICE",
+        "paymentMethod": "UNKNOWN",
+        "paymentMethodSource": "PRINTED",
+        "warrantyCandidates": []
+      },
+      "ResultPath": "$.enrichResult",
       "Next": "SaveExpense"
     },
     "SaveExpense": {
@@ -349,7 +407,8 @@
           "issues.$": "$.categorizeResult.issues",
           "needsReview.$": "$.categorizeResult.needsReview",
           "dupHash.$": "$.validateResult.dupHash",
-          "categorization.$": "$.categorizeResult"
+          "categorization.$": "$.categorizeResult",
+          "enrichResult.$": "$.enrichResult"
         }
       },
       "ResultSelector": {
@@ -381,6 +440,58 @@
           "Next": "MarkFailed"
         }
       ],
+      "Next": "CreateWarrantyItems"
+    },
+    "CreateWarrantyItems": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CreateWarrantyItemsFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "bucket.$": "$.bucket",
+          "key.$": "$.key",
+          "contentType.$": "$.contentType",
+          "extraction.$": "$.validateResult.extraction",
+          "enrichResult.$": "$.enrichResult",
+          "saveResult.$": "$.saveResult"
+        }
+      },
+      "ResultPath": "$.warrantyResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.warrantyError",
+          "Next": "CreateWarrantyFallbackError"
+        }
+      ],
+      "Next": "MarkProcessed"
+    },
+    "CreateWarrantyFallbackError": {
+      "Type": "Pass",
+      "Comment": "Warranty vault creation errors never fail receipt processing.",
+      "Result": {
+        "createdCount": 0,
+        "skipped": true
+      },
+      "ResultPath": "$.warrantyResult",
       "Next": "MarkProcessed"
     },
     "MarkProcessed": {

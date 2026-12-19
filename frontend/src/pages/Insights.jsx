@@ -28,6 +28,9 @@ function renderInsightFacts(data = {}) {
   if (data.unreviewedCount > 0) {
     facts.push(`${data.unreviewedCount} unreviewed excluded`);
   }
+  if (data.expiresOn) facts.push(`Expires: ${data.expiresOn}`);
+  if (data.daysLeft !== undefined) facts.push(`Days left: ${data.daysLeft}`);
+  if (data.expectedBy) facts.push(`Expected by: ${data.expectedBy}`);
   return facts;
 }
 

@@ -1354,3 +1354,314 @@ def dismiss_user_insight(
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             return None
         raise
+
+
+def increment_daily_warranty_llm_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily optional warranty-classification LLM counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"WARRANTY_LLM#{utc_date_str}",
+        "warrantyLlmCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def get_user_prefs(table_name: str, user_id: str) -> dict[str, Any] | None:
+    """Fetch a user's preference record, or None if not yet created."""
+    table = get_dynamodb_resource().Table(table_name)
+    resp = table.get_item(Key={"userId": user_id})
+    item = resp.get("Item")
+    return serialize_dynamodb_item(item) if item else None
+
+
+def ensure_user_prefs(
+    table_name: str,
+    user_id: str,
+    *,
+    email: str | None = None,
+    now_iso: str,
+) -> dict[str, Any]:
+    """
+    Idempotently create a UserPrefs record (`reminderOptIn=True` by default) and
+    populate `email` from JWT claims if missing.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    item: dict[str, Any] = {
+        "userId": user_id,
+        "email": email,
+        "reminderOptIn": True,
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+    }
+    try:
+        table.put_item(
+            Item=sanitize_for_dynamodb(item),
+            ConditionExpression="attribute_not_exists(userId)",
+        )
+        return serialize_dynamodb_item(item)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+
+    existing = get_user_prefs(table_name, user_id)
+    if existing is None:
+        return serialize_dynamodb_item(item)
+    if email and not existing.get("email"):
+        resp = table.update_item(
+            Key={"userId": user_id},
+            UpdateExpression="SET email = :email, updatedAt = :now",
+            ExpressionAttributeValues={":email": email, ":now": now_iso},
+            ReturnValues="ALL_NEW",
+        )
+        return serialize_dynamodb_item(resp["Attributes"])
+    return existing
+
+
+def update_user_prefs(
+    table_name: str,
+    user_id: str,
+    *,
+    reminder_opt_in: bool,
+    email: str | None = None,
+    now_iso: str,
+) -> dict[str, Any]:
+    """Update reminderOptIn (and populate email if present/missing)."""
+    table = get_dynamodb_resource().Table(table_name)
+    expr = "SET reminderOptIn = :opt, updatedAt = :now, createdAt = if_not_exists(createdAt, :now)"
+    values: dict[str, Any] = {":opt": bool(reminder_opt_in), ":now": now_iso}
+    if email:
+        expr += ", email = :email"
+        values[":email"] = email
+    resp = table.update_item(
+        Key={"userId": user_id},
+        UpdateExpression=expr,
+        ExpressionAttributeValues=values,
+        ReturnValues="ALL_NEW",
+    )
+    return serialize_dynamodb_item(resp["Attributes"])
+
+
+def put_warranty_item_if_not_exists(table_name: str, item: dict[str, Any]) -> bool:
+    """Idempotently persist a WarrantyItems record (returns False if already created)."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.put_item(
+            Item=sanitize_for_dynamodb(item),
+            ConditionExpression="attribute_not_exists(warrantyId)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def get_warranty_item(
+    table_name: str,
+    user_id: str,
+    warranty_id: str,
+    *,
+    raw: bool = False,
+) -> dict[str, Any] | None:
+    """Fetch a single WarrantyItem owned by `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    resp = table.get_item(Key={"userId": user_id, "warrantyId": warranty_id})
+    item = resp.get("Item")
+    if not item:
+        return None
+    return item if raw else serialize_dynamodb_item(item)
+
+
+def query_warranty_items_by_user(
+    table_name: str,
+    user_id: str,
+    *,
+    status: str | None = None,
+    expense_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Query all WarrantyItems for `user_id`, sorted by expiresOn ascending (nulls last)."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    serialized = [serialize_dynamodb_item(it) for it in items]
+    if status:
+        target_st = status.strip().upper()
+        serialized = [it for it in serialized if str(it.get("status") or "").upper() == target_st]
+    if expense_id:
+        serialized = [it for it in serialized if it.get("expenseId") == expense_id]
+
+    serialized.sort(
+        key=lambda it: (
+            0 if it.get("expiresOn") else 1,
+            str(it.get("expiresOn") or "9999-12-31"),
+            str(it.get("createdAt") or ""),
+        )
+    )
+    return serialized
+
+
+def query_warranty_items_by_expiry(
+    table_name: str,
+    *,
+    max_expires_on: str,
+    status: str = "ACTIVE",
+) -> list[dict[str, Any]]:
+    """
+    Query the ByExpiry GSI for items in `status` expiring on or before `max_expires_on`.
+    Note: `status` as hash key concentrates ACTIVE items on one partition; acceptable at small/medium scale.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "IndexName": "ByExpiry",
+        "KeyConditionExpression": Key("status").eq(status) & Key("expiresOn").lte(max_expires_on),
+    }
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return [serialize_dynamodb_item(it) for it in items]
+
+
+def update_warranty_item_optimistic(
+    table_name: str,
+    user_id: str,
+    warranty_id: str,
+    expected_version: int,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
+    """Update WarrantyItem fields using optimistic locking on `version`."""
+    table = get_dynamodb_resource().Table(table_name)
+    sanitized = sanitize_for_dynamodb(updates)
+
+    set_parts: list[str] = ["version = :next_version"]
+    remove_parts: list[str] = []
+    expr_names: dict[str, str] = {}
+    expr_values: dict[str, Any] = {
+        ":expected_version": expected_version,
+        ":next_version": expected_version + 1,
+    }
+
+    idx = 0
+    for attr_name, attr_val in sanitized.items():
+        if attr_name in ("userId", "warrantyId", "version"):
+            continue
+        idx += 1
+        name_ph = f"#wk{idx}"
+        val_ph = f":wv{idx}"
+        if attr_name == "expiresOn" and (attr_val is None or attr_val == ""):
+            # Omit/remove expiresOn when None so ByExpiry GSI never sees NULL keys.
+            expr_names[name_ph] = attr_name
+            remove_parts.append(name_ph)
+            continue
+        expr_names[name_ph] = attr_name
+        expr_values[val_ph] = attr_val
+        set_parts.append(f"{name_ph} = {val_ph}")
+
+    update_expr = "SET " + ", ".join(set_parts)
+    if remove_parts:
+        update_expr += " REMOVE " + ", ".join(remove_parts)
+
+    try:
+        resp = table.update_item(
+            Key={"userId": user_id, "warrantyId": warranty_id},
+            UpdateExpression=update_expr,
+            ConditionExpression="attribute_exists(warrantyId) AND (#cur_ver = :expected_version OR attribute_not_exists(#cur_ver))",
+            ExpressionAttributeNames={**expr_names, "#cur_ver": "version"},
+            ExpressionAttributeValues=expr_values,
+            ReturnValues="ALL_NEW",
+        )
+        return serialize_dynamodb_item(resp["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise ConflictError("Warranty item was modified concurrently.") from exc
+        raise
+
+
+def delete_warranty_item(table_name: str, user_id: str, warranty_id: str) -> bool:
+    """Delete a WarrantyItem owned by `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.delete_item(
+            Key={"userId": user_id, "warrantyId": warranty_id},
+            ConditionExpression="attribute_exists(userId) AND attribute_exists(warrantyId)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def transition_warranty_expired(
+    table_name: str,
+    user_id: str,
+    warranty_id: str,
+    now_iso: str,
+) -> bool:
+    """Idempotently transition an ACTIVE WarrantyItem to EXPIRED."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.update_item(
+            Key={"userId": user_id, "warrantyId": warranty_id},
+            UpdateExpression="SET #st = :expired, updatedAt = :now",
+            ConditionExpression="attribute_exists(warrantyId) AND #st = :active",
+            ExpressionAttributeNames={"#st": "status"},
+            ExpressionAttributeValues={":expired": "EXPIRED", ":active": "ACTIVE", ":now": now_iso},
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def record_warranty_reminder_sent(
+    table_name: str,
+    user_id: str,
+    warranty_id: str,
+    stage: str,
+    now_iso: str,
+    *,
+    email_status: str | None = None,
+) -> None:
+    """Record idempotent reminder stage timestamp and optional email delivery status."""
+    table = get_dynamodb_resource().Table(table_name)
+    # Initialize map cleanly if needed, then set nested stage key in two safe steps or if_not_exists.
+    table.update_item(
+        Key={"userId": user_id, "warrantyId": warranty_id},
+        UpdateExpression="SET remindersSent = if_not_exists(remindersSent, :empty), updatedAt = :now",
+        ExpressionAttributeValues={":empty": {}, ":now": now_iso},
+    )
+    set_expr = "SET remindersSent.#stage = :now, updatedAt = :now"
+    vals: dict[str, Any] = {":now": now_iso}
+    if email_status is not None:
+        set_expr += ", emailStatus = :emailStatus"
+        vals[":emailStatus"] = email_status
+    table.update_item(
+        Key={"userId": user_id, "warrantyId": warranty_id},
+        UpdateExpression=set_expr,
+        ExpressionAttributeNames={"#stage": stage},
+        ExpressionAttributeValues=vals,
+    )

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchAuthSession, getCurrentUser, signOut } from "aws-amplify/auth";
 import { getMissingEnvVars } from "./aws-config";
-import { getInsights, listExpenses } from "./api/client";
+import { getInsights, getMyPrefs, listExpenses } from "./api/client";
 import Login from "./pages/Login";
 import Upload from "./pages/Upload";
 import Receipts from "./pages/Receipts";
@@ -16,6 +16,7 @@ import Chat from "./pages/Chat";
 import Insights from "./pages/Insights";
 import Export from "./pages/Export";
 import Budgets from "./pages/Budgets";
+import Warranty from "./pages/Warranty";
 
 function hasExpensesUrlQuery() {
   if (typeof window === "undefined") return false;
@@ -79,6 +80,7 @@ export default function App() {
       const session = await fetchAuthSession();
       const email = session.tokens?.idToken?.payload?.email || current.username;
       setUser({ ...current, email });
+      getMyPrefs().catch(() => {});
       await refreshCounts();
     } catch {
       setUser(null);
@@ -170,6 +172,13 @@ export default function App() {
                 onClick={() => setActivePage("budgets")}
               >
                 Budgets
+              </button>
+              <button
+                type="button"
+                className={`nav-btn ${activePage === "warranty" ? "nav-btn-active" : ""}`}
+                onClick={() => setActivePage("warranty")}
+              >
+                Warranty
               </button>
               <button
                 type="button"
@@ -274,9 +283,12 @@ export default function App() {
             onOpenReviewQueue={() => setActivePage("reviewQueue")}
             onOpenGstReport={() => setActivePage("gst")}
             onOpenBudgets={() => setActivePage("budgets")}
+            onOpenWarranty={() => setActivePage("warranty")}
           />
         ) : activePage === "budgets" ? (
           <Budgets onOpenReviewQueue={() => setActivePage("reviewQueue")} />
+        ) : activePage === "warranty" ? (
+          <Warranty onOpenExpense={openExpenseReview} />
         ) : activePage === "gst" ? (
           <GstReport
             onOpenReview={openExpenseReview}

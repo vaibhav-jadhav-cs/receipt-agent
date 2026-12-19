@@ -77,6 +77,22 @@ def extract_user_id(event: dict[str, Any]) -> str | None:
     return None
 
 
+def extract_user_email(event: dict[str, Any]) -> str | None:
+    """Extract authenticated user's email from Cognito JWT claims when present."""
+    claims = (
+        event.get("requestContext", {})
+        .get("authorizer", {})
+        .get("jwt", {})
+        .get("claims", {})
+    )
+    if not isinstance(claims, dict):
+        return None
+    email = claims.get("email")
+    if isinstance(email, str) and email.strip():
+        return email.strip()
+    return None
+
+
 def extract_request_id(event: dict[str, Any]) -> str | None:
     """Return the API Gateway request ID if present."""
     request_id = event.get("requestContext", {}).get("requestId")

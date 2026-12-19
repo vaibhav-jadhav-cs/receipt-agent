@@ -500,6 +500,32 @@ def _iter_ocr_line_blocks(documents: list[dict[str, Any]], top_blocks: list[dict
     return lines
 
 
+def extract_ocr_lines_from_textract(raw_response: dict[str, Any] | None) -> list[str]:
+    """Return ordered LINE strings from a Textract AnalyzeExpense response dict."""
+    if not isinstance(raw_response, dict):
+        return []
+    documents = [d for d in (raw_response.get("ExpenseDocuments") or []) if isinstance(d, dict)]
+    top_blocks = raw_response.get("Blocks") if isinstance(raw_response.get("Blocks"), list) else None
+    blocks = _iter_ocr_line_blocks(documents, top_blocks)
+    out: list[str] = []
+    for block in blocks:
+        text = str(block.get("Text") or "").strip()
+        if text:
+            out.append(text)
+    if not out:
+        # Also include SummaryField LabelDetection/ValueDetection text when Blocks list is empty.
+        for doc in documents:
+            for field in doc.get("SummaryFields") or []:
+                if not isinstance(field, dict):
+                    continue
+                lbl = str((field.get("LabelDetection") or {}).get("Text") or "").strip()
+                val = str((field.get("ValueDetection") or {}).get("Text") or "").strip()
+                combined = " ".join(p for p in (lbl, val) if p)
+                if combined:
+                    out.append(combined)
+    return out
+
+
 def _extract_tax_breakup_from_ocr_lines(
     line_blocks: list[dict[str, Any]],
 ) -> tuple[

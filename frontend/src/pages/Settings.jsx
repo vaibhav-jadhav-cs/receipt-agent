@@ -4,13 +4,16 @@ import {
   deleteCategory,
   deleteRule,
   getCategories,
+  getMyPrefs,
   listRules,
+  updateMyPrefs,
 } from "../api/client";
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState("categories");
   const [categories, setCategories] = useState([]);
   const [rules, setRules] = useState([]);
+  const [prefs, setPrefs] = useState(null);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [reassignTarget, setReassignTarget] = useState({});
   const [pendingDeleteName, setPendingDeleteName] = useState("");
@@ -23,9 +26,14 @@ export default function Settings() {
     setLoading(true);
     setError("");
     try {
-      const [catRes, ruleRes] = await Promise.all([getCategories(), listRules()]);
+      const [catRes, ruleRes, prefsRes] = await Promise.all([
+        getCategories(),
+        listRules(),
+        getMyPrefs().catch(() => null),
+      ]);
       setCategories(catRes.categories || []);
       setRules(ruleRes.rules || []);
+      if (prefsRes?.prefs) setPrefs(prefsRes.prefs);
     } catch (err) {
       setError(err.message || "Failed to load settings.");
     } finally {
@@ -108,7 +116,7 @@ export default function Settings() {
         </button>
       </div>
 
-      <div className="tab-row" role="tablist" aria-label="Settings sections" style={{ maxWidth: "360px" }}>
+      <div className="tab-row" role="tablist" aria-label="Settings sections" style={{ maxWidth: "520px" }}>
         <button
           type="button"
           role="tab"
@@ -126,6 +134,15 @@ export default function Settings() {
           onClick={() => setActiveTab("rules")}
         >
           Learned Rules ({rules.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "notifications"}
+          className={`tab-btn ${activeTab === "notifications" ? "tab-btn-active" : ""}`}
+          onClick={() => setActiveTab("notifications")}
+        >
+          Reminders
         </button>
       </div>
 
@@ -266,6 +283,41 @@ export default function Settings() {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {!loading && activeTab === "notifications" && (
+        <div className="insight-card">
+          <h3 style={{ marginTop: 0 }}>Daily Reminder Emails (09:00 IST)</h3>
+          <p className="muted">
+            When Amazon SES is enabled on this deployment, daily reminders for expiring warranties
+            and overdue refunds can also be emailed to your Cognito address ({prefs?.email || "not set"}).
+            In-app insights are always created regardless of email settings.
+          </p>
+          <label className="checkbox-inline" htmlFor="prefs-reminder-optin">
+            <input
+              id="prefs-reminder-optin"
+              type="checkbox"
+              checked={prefs ? Boolean(prefs.reminderOptIn) : true}
+              disabled={busy}
+              onChange={async (e) => {
+                const nextVal = e.target.checked;
+                setBusy(true);
+                setError("");
+                setInfo("");
+                try {
+                  const res = await updateMyPrefs({ reminderOptIn: nextVal });
+                  setPrefs(res.prefs);
+                  setInfo(`Daily email reminders ${nextVal ? "enabled" : "disabled"}.`);
+                } catch (err) {
+                  setError(err.message || "Failed to update notification preferences.");
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            />
+            <span>Receive daily reminder emails when SES is enabled</span>
+          </label>
         </div>
       )}
     </section>

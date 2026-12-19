@@ -60,6 +60,19 @@ VOICE_EDIT_MAX_TOKENS: int = 512
 VOICE_EDIT_TIMEOUT_SECONDS: float = 20.0
 DEFAULT_VOICE_EDITS_PER_USER_PER_DAY: int = 100
 
+# Feature 4 & 5: Warranty Vault, Refunds & Payment Method configuration
+VAULT_PREFIX: str = "vault"
+MAX_WARRANTY_MONTHS: int = 120
+MAX_PRINTED_WARRANTY_SNIPPET: int = 80
+MAX_WARRANTY_ENHANCED_DIM: int = 3000
+WARRANTY_ENHANCED_QUALITY: int = 88
+DEFAULT_WARRANTY_REMINDER_DAYS: int = 15
+DEFAULT_WARRANTY_MIN_AMOUNT: Decimal = Decimal("500")
+DEFAULT_WARRANTY_LLM_PER_USER_PER_DAY: int = 50
+DEFAULT_REFUND_EXPECTED_DAYS: int = 14
+WARRANTY_STATUSES: tuple[str, ...] = ("ACTIVE", "CLAIMED", "IGNORED", "EXPIRED")
+WARRANTY_SOURCES: tuple[str, ...] = ("PRINTED", "SUGGESTED", "USER")
+
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
 SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")
 LLM_FALLBACK_FAILED_CODE: str = "LLM_FALLBACK_FAILED"
@@ -307,3 +320,73 @@ def get_voice_edit_model_id() -> str:
         or os.environ.get("CHAT_MODEL_ID", "").strip()
         or os.environ.get("CATEGORIZER_MODEL_ID", "").strip()
     )
+
+
+def get_user_prefs_table_name() -> str:
+    table_name = os.environ.get("USER_PREFS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("USER_PREFS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_warranty_items_table_name() -> str:
+    table_name = os.environ.get("WARRANTY_ITEMS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("WARRANTY_ITEMS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_warranty_reminder_days() -> int:
+    raw = os.environ.get("WARRANTY_REMINDER_DAYS", str(DEFAULT_WARRANTY_REMINDER_DAYS)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_WARRANTY_REMINDER_DAYS
+
+
+def get_warranty_min_amount() -> Decimal:
+    raw = os.environ.get("WARRANTY_MIN_AMOUNT", str(DEFAULT_WARRANTY_MIN_AMOUNT)).strip()
+    try:
+        val = Decimal(raw)
+        return val if val.is_finite() and val >= Decimal("0") else DEFAULT_WARRANTY_MIN_AMOUNT
+    except InvalidOperation:
+        return DEFAULT_WARRANTY_MIN_AMOUNT
+
+
+def get_warranty_llm_enabled() -> bool:
+    raw = os.environ.get("WARRANTY_LLM_ENABLED", "true").strip().lower()
+    return raw not in ("false", "0", "no", "off")
+
+
+def get_warranty_llm_per_user_per_day() -> int:
+    raw = os.environ.get(
+        "WARRANTY_LLM_PER_USER_PER_DAY", str(DEFAULT_WARRANTY_LLM_PER_USER_PER_DAY)
+    ).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_WARRANTY_LLM_PER_USER_PER_DAY
+
+
+def get_warranty_model_id() -> str:
+    return (
+        os.environ.get("WARRANTY_MODEL_ID", "").strip()
+        or os.environ.get("CATEGORIZER_MODEL_ID", "").strip()
+        or os.environ.get("CHAT_MODEL_ID", "").strip()
+    )
+
+
+def get_refund_expected_days() -> int:
+    raw = os.environ.get("REFUND_EXPECTED_DAYS", str(DEFAULT_REFUND_EXPECTED_DAYS)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_REFUND_EXPECTED_DAYS
+
+
+def get_sender_email() -> str:
+    return os.environ.get("SENDER_EMAIL", "").strip()
+
+
+def get_ses_region() -> str:
+    return os.environ.get("SES_REGION", os.environ.get("AWS_REGION", "us-east-1")).strip() or "us-east-1"

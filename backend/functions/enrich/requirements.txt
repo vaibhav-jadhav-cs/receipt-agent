@@ -1,0 +1,1 @@
+# Shared dependencies (boto3, google-genai, strands-agents) are provided by runtime and layers.

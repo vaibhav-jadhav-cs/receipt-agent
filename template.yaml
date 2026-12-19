@@ -71,6 +71,47 @@ Parameters:
     MinValue: 1
     Description: Maximum number of AI voice-edit proposals per user per UTC day.
 
+  WarrantyReminderDays:
+    Type: Number
+    Default: 15
+    MinValue: 1
+    Description: Number of days ahead of warranty expiry to create reminders and insights.
+
+  WarrantyMinAmount:
+    Type: String
+    Default: "500"
+    Description: Minimum line-item or bill amount (INR) before auto-detecting warranty items.
+
+  WarrantyLlmEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable optional batched LLM durability classification for ambiguous line items.
+
+  WarrantyLlmPerUserPerDay:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: Maximum number of optional warranty LLM classification calls per user per UTC day.
+
+  RefundExpectedDays:
+    Type: Number
+    Default: 14
+    MinValue: 1
+    Description: Default expected refund window in days when marking an expense PENDING refund.
+
+  SenderEmail:
+    Type: String
+    Default: ""
+    Description: Verified Amazon SES sender email for daily reminder emails (leave empty to disable SES email delivery).
+
+  SesRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS region configured for Amazon SES email sending.
+
   SpendSpikeMinAmount:
     Type: String
     Default: "2000"
@@ -120,6 +161,7 @@ Parameters:
 
 Conditions:
   HasGeminiKmsKey: !Not [!Equals [!Ref GeminiApiKeyKmsKeyArn, ""]]
+  HasSenderEmail: !Not [!Equals [!Ref SenderEmail, ""]]
 
 Globals:
   Function:
@@ -179,6 +221,8 @@ Resources:
             Status: Enabled
             Prefix: exports/
             ExpirationInDays: 1
+          # Note: vault/ warranty proof copies intentionally have no lifecycle expiration;
+          # archival retention and cleanup will be managed by the account-deletion feature later.
 
   # ---------------------------------------------------------------------------
   # Storage: DynamoDB Tables (on-demand + PITR)
@@ -380,6 +424,53 @@ Resources:
           KeyType: HASH
         - AttributeName: budgetKey
           KeyType: RANGE
+
+  UserPrefsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-user-prefs"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+
+  WarrantyItemsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-warranty-items"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: warrantyId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: expiresOn
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: warrantyId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: ByExpiry
+          # Trade-off: partitioning by low-cardinality `status` (e.g. ACTIVE) funnels active
+          # items into one partition for the daily expiry sweep, which is acceptable at this scale.
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: expiresOn
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
 
   # ---------------------------------------------------------------------------
   # Authentication: Amazon Cognito User Pool & App Client (no client secret)
@@ -1002,6 +1093,176 @@ Resources:
             Path: /expenses/{expenseId}/voice-edit
             Method: POST
 
+  UserPrefsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-user-prefs"
+      CodeUri: backend/functions/user_prefs/
+      Description: Read and update authenticated user notification preferences and JWT email.
+      Environment:
+        Variables:
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadWriteOwnUserPrefs
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UserPrefsTable.Arn
+      Events:
+        GetMyPrefs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/prefs
+            Method: GET
+        PutMyPrefs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/prefs
+            Method: PUT
+
+  WarrantyApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-warranty-api"
+      CodeUri: backend/functions/warranty_api/
+      Description: Warranty vault CRUD, summary, and short-lived presigned proof URLs.
+      Environment:
+        Variables:
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          EXPENSES_TABLE: !Ref ExpensesTable
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowManageOwnWarrantyItems
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+              Resource: !GetAtt WarrantyItemsTable.Arn
+            - Sid: AllowReadExpenseForManualWarrantyAdd
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt ExpensesTable.Arn
+            - Sid: AllowReadOriginalAndVaultProofs
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource:
+                - !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+                - !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/vault/*"
+      Events:
+        ListWarranty:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /warranty
+            Method: GET
+        WarrantySummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /warranty/summary
+            Method: GET
+        GetWarrantyDetail:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /warranty/{id}
+            Method: GET
+        CreateWarrantyItem:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /warranty
+            Method: POST
+        PatchWarrantyItem:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /warranty/{id}
+            Method: PATCH
+        DeleteWarrantyItem:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /warranty/{id}
+            Method: DELETE
+
+  DailyRemindersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-daily-reminders"
+      CodeUri: backend/functions/daily_reminders/
+      Timeout: 60
+      MemorySize: 512
+      Description: Daily 09:00 Asia/Kolkata reminder job for expiring warranties and overdue refunds.
+      Environment:
+        Variables:
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          INSIGHTS_TABLE: !Ref InsightsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          WARRANTY_REMINDER_DAYS: !Ref WarrantyReminderDays
+          SENDER_EMAIL: !Ref SenderEmail
+          SES_REGION: !Ref SesRegion
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowSweepWarrantyByExpiryAndUpdateStatus
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource:
+                - !GetAtt WarrantyItemsTable.Arn
+                - !Sub "${WarrantyItemsTable.Arn}/index/ByExpiry"
+            - Sid: AllowUpsertReminderInsights
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt InsightsTable.Arn
+            - Sid: AllowReadUserPrefsForEmailOptIn
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowQueryExpensesForOverdueRefunds
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - !If
+              - HasSenderEmail
+              - Sid: AllowSendReminderEmailsViaSes
+                Effect: Allow
+                Action:
+                  - ses:SendEmail
+                  - ses:SendRawEmail
+                # SES verified identity scoping uses '*' or identity ARN depending on account config; condition limits to HasSenderEmail.
+                Resource: "*"
+              - !Ref "AWS::NoValue"
+      Events:
+        DailyIstMorningSchedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: "cron(0 9 * * ? *)"
+            ScheduleExpressionTimezone: "Asia/Kolkata"
+            Description: Trigger daily warranty expiry and overdue refund reminders at 09:00 IST.
+
   ComputeInsightsFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1381,6 +1642,95 @@ Resources:
                 - dynamodb:PutItem
               Resource: !GetAtt ExpensesTable.Arn
 
+  EnrichFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-enrich"
+      CodeUri: backend/functions/enrich/
+      Timeout: 25
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Enrich extraction with documentType, paymentMethod, and warranty candidates before SaveExpense.
+      Environment:
+        Variables:
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          CATEGORIZER_MODEL_ID: !Ref CategorizerModelId
+          CHAT_MODEL_ID: !Ref ChatModelId
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          WARRANTY_MIN_AMOUNT: !Ref WarrantyMinAmount
+          WARRANTY_LLM_ENABLED: !Ref WarrantyLlmEnabled
+          WARRANTY_LLM_PER_USER_PER_DAY: !Ref WarrantyLlmPerUserPerDay
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadProcessedTextractJson
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/processed/*"
+            - Sid: AllowIncrementWarrantyLlmDailyCounter
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeWarrantyClassificationModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports direct foundation models and cross-region inference profiles.
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${CategorizerModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${CategorizerModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+
+  CreateWarrantyItemsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-create-warranty-items"
+      CodeUri: backend/functions/create_warranty_items/
+      Timeout: 25
+      MemorySize: 512
+      Description: Persist WarrantyItems and generate grayscale archival copy under vault/ without touching uploads/.
+      Environment:
+        Variables:
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowPutWarrantyItemsOnly
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt WarrantyItemsTable.Arn
+            - Sid: AllowReadUploadedOriginalProof
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+            - Sid: AllowWriteVaultEnhancedCopy
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/vault/*"
+
   MarkFailedFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1434,7 +1784,9 @@ Resources:
                   - !GetAtt MergeResultsFunction.Arn
                   - !GetAtt ValidateFunction.Arn
                   - !GetAtt CategorizeAgentFunction.Arn
+                  - !GetAtt EnrichFunction.Arn
                   - !GetAtt SaveExpenseFunction.Arn
+                  - !GetAtt CreateWarrantyItemsFunction.Arn
                   - !GetAtt MarkFailedFunction.Arn
               - Sid: AllowUpdateReceiptsTable
                 Effect: Allow
@@ -1472,7 +1824,9 @@ Resources:
         MergeResultsFunctionArn: !GetAtt MergeResultsFunction.Arn
         ValidateFunctionArn: !GetAtt ValidateFunction.Arn
         CategorizeAgentFunctionArn: !GetAtt CategorizeAgentFunction.Arn
+        EnrichFunctionArn: !GetAtt EnrichFunction.Arn
         SaveExpenseFunctionArn: !GetAtt SaveExpenseFunction.Arn
+        CreateWarrantyItemsFunctionArn: !GetAtt CreateWarrantyItemsFunction.Arn
         MarkFailedFunctionArn: !GetAtt MarkFailedFunction.Arn
       Role: !GetAtt ProcessReceiptStateMachineRole.Arn
       Tracing:

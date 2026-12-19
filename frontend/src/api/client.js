@@ -216,6 +216,60 @@ export async function dismissInsight(insightId) {
   });
 }
 
+export async function getMyPrefs() {
+  return apiFetch("/me/prefs", { method: "GET" });
+}
+
+export async function updateMyPrefs({ reminderOptIn }) {
+  return apiFetch("/me/prefs", {
+    method: "PUT",
+    body: JSON.stringify({ reminderOptIn: Boolean(reminderOptIn) }),
+  });
+}
+
+export async function listWarrantyItems({ status, expiringWithinDays, expenseId } = {}) {
+  const params = new URLSearchParams();
+  if (status && status !== "ALL") params.set("status", status);
+  if (expiringWithinDays !== undefined && expiringWithinDays !== null && expiringWithinDays !== "") {
+    params.set("expiringWithinDays", String(expiringWithinDays));
+  }
+  if (expenseId) params.set("expenseId", expenseId);
+  const qs = params.toString();
+  return apiFetch(`/warranty${qs ? `?${qs}` : ""}`, { method: "GET" });
+}
+
+export async function getWarrantySummary() {
+  return apiFetch("/warranty/summary", { method: "GET" });
+}
+
+export async function getWarrantyItemDetail(warrantyId) {
+  return apiFetch(`/warranty/${encodeURIComponent(warrantyId)}`, { method: "GET" });
+}
+
+export async function createWarrantyItem({ expenseId, itemDescription, warrantyMonths }) {
+  return apiFetch("/warranty", {
+    method: "POST",
+    body: JSON.stringify({
+      expenseId,
+      itemDescription,
+      ...(warrantyMonths !== "" && warrantyMonths !== null && warrantyMonths !== undefined
+        ? { warrantyMonths: Number(warrantyMonths) }
+        : {}),
+    }),
+  });
+}
+
+export async function updateWarrantyItem(warrantyId, payload) {
+  return apiFetch(`/warranty/${encodeURIComponent(warrantyId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteWarrantyItem(warrantyId) {
+  return apiFetch(`/warranty/${encodeURIComponent(warrantyId)}`, { method: "DELETE" });
+}
+
 export async function getExportPreview({ from, to, status = "CONFIRMED" } = {}) {
   const params = new URLSearchParams();
   if (from) params.set("from", from);

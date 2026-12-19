@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getAnalyticsSummary, getBudgetStatus } from "../api/client";
+import { getAnalyticsSummary, getBudgetStatus, getWarrantySummary } from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
 
 function istTodayParts() {
@@ -68,6 +68,7 @@ export default function Dashboard({
   onOpenReviewQueue,
   onOpenGstReport,
   onOpenBudgets,
+  onOpenWarranty,
 }) {
   const initialRange = useMemo(() => getPresetDates("this_month"), []);
   const [preset, setPreset] = useState("this_month");
@@ -77,6 +78,7 @@ export default function Dashboard({
   const [groupBy, setGroupBy] = useState("category");
   const [summary, setSummary] = useState(null);
   const [budgetStatus, setBudgetStatus] = useState(null);
+  const [warrantySummary, setWarrantySummary] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -84,16 +86,18 @@ export default function Dashboard({
     setLoading(true);
     setError("");
     try {
-      const [data, bStatus] = await Promise.all([
+      const [data, bStatus, wSummary] = await Promise.all([
         getAnalyticsSummary({
           from: fromDate,
           to: toDate,
           includeUnreviewed,
         }),
         getBudgetStatus().catch(() => null),
+        getWarrantySummary().catch(() => null),
       ]);
       setSummary(data);
       if (bStatus) setBudgetStatus(bStatus);
+      if (wSummary) setWarrantySummary(wSummary);
     } catch (err) {
       setError(err.message || "Failed to load analytics summary.");
     } finally {
@@ -411,6 +415,35 @@ export default function Dashboard({
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {warrantySummary && (warrantySummary.active > 0 || warrantySummary.expiringWithin30Days > 0) && (
+            <div className="insight-card" style={{ marginBottom: "1rem" }}>
+              <div className="section-header" style={{ marginBottom: "0.5rem" }}>
+                <h3 style={{ margin: 0, fontSize: "1rem" }}>
+                  Warranty Vault — Expiring Soon ({warrantySummary.expiringWithin30Days} in 30d / {warrantySummary.active} active)
+                </h3>
+                {typeof onOpenWarranty === "function" && (
+                  <button type="button" className="link-btn" onClick={onOpenWarranty}>
+                    Open Warranty Vault &rarr;
+                  </button>
+                )}
+              </div>
+              {(warrantySummary.expiringSoon || []).length === 0 ? (
+                <p className="muted" style={{ margin: 0 }}>
+                  {warrantySummary.active} active warrant{warrantySummary.active === 1 ? "y" : "ies"} — none expiring in the next 30 days.
+                </p>
+              ) : (
+                <ul className="issue-list">
+                  {warrantySummary.expiringSoon.map((w) => (
+                    <li key={w.warrantyId}>
+                      <strong>{w.itemDescription}</strong> ({w.vendorName || "Unknown"}) — expires{" "}
+                      <strong>{w.expiresOn}</strong> ({w.daysLeft} day{w.daysLeft === 1 ? "" : "s"} left)
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
 

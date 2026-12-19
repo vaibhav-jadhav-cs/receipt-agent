@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   confirmExpense,
+  createWarrantyItem,
   getCategories,
   getExpenseDetail,
+  listWarrantyItems,
   recategorizeExpenses,
   updateExpense,
 } from "../api/client";
@@ -63,6 +65,10 @@ export default function ExpenseReview({
   const [forceConfirm, setForceConfirm] = useState(false);
   const [recatPrompt, setRecatPrompt] = useState(null);
   const [recatBusy, setRecatBusy] = useState(false);
+  const [warrantyItems, setWarrantyItems] = useState([]);
+  const [newWarrantyDesc, setNewWarrantyDesc] = useState("");
+  const [newWarrantyMonths, setNewWarrantyMonths] = useState("");
+  const [addingWarranty, setAddingWarranty] = useState(false);
   const [error, setError] = useState("");
   const [conflictMsg, setConflictMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
@@ -73,13 +79,15 @@ export default function ExpenseReview({
     setError("");
     setClientErrors({});
     try {
-      const [data, catRes] = await Promise.all([
+      const [data, catRes, wRes] = await Promise.all([
         getExpenseDetail(expenseId),
         getCategories(),
+        listWarrantyItems({ expenseId }).catch(() => ({ items: [] })),
       ]);
       setDetail(data);
       setCategories(catRes.categories || []);
       setForm(toFormState(data.expense));
+      setWarrantyItems(wRes.items || []);
     } catch (err) {
       setError(err.message || "Failed to load expense.");
     } finally {
@@ -867,6 +875,80 @@ export default function ExpenseReview({
                 )}
               </div>
             </form>
+
+            <div style={{ marginTop: "1.5rem" }}>
+              <h4>Warranty Items ({warrantyItems.length})</h4>
+              {warrantyItems.length === 0 ? (
+                <p className="muted" style={{ marginTop: 0 }}>
+                  No warranty items recorded for this expense yet.
+                </p>
+              ) : (
+                <ul className="issue-list" style={{ marginBottom: "0.75rem" }}>
+                  {warrantyItems.map((w) => (
+                    <li key={w.warrantyId}>
+                      <strong>{w.itemDescription}</strong> —{" "}
+                      {w.warrantyMonths ? `${w.warrantyMonths} months` : "Period not set"}
+                      {w.expiresOn ? ` (expires ${w.expiresOn})` : ""} [
+                      {w.warrantySource === "PRINTED"
+                        ? "Printed on bill"
+                        : w.warrantySource === "SUGGESTED"
+                          ? "Suggested, verify"
+                          : w.warrantySource === "USER"
+                            ? "You set this"
+                            : "Needs period"}
+                      ] — <span className="badge badge-uploaded">{w.status}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  type="text"
+                  aria-label="Warranty item description"
+                  placeholder={expense.vendorName ? `${expense.vendorName} item...` : "Item description..."}
+                  value={newWarrantyDesc}
+                  onChange={(e) => setNewWarrantyDesc(e.target.value)}
+                  maxLength={200}
+                />
+                <input
+                  type="number"
+                  aria-label="Warranty period in months"
+                  min={1}
+                  max={120}
+                  style={{ width: "120px" }}
+                  placeholder="Months (opt.)"
+                  value={newWarrantyMonths}
+                  onChange={(e) => setNewWarrantyMonths(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={addingWarranty || !newWarrantyDesc.trim()}
+                  onClick={async () => {
+                    setAddingWarranty(true);
+                    setError("");
+                    try {
+                      await createWarrantyItem({
+                        expenseId: expense.expenseId,
+                        itemDescription: newWarrantyDesc.trim(),
+                        warrantyMonths: newWarrantyMonths.trim(),
+                      });
+                      setNewWarrantyDesc("");
+                      setNewWarrantyMonths("");
+                      const wRes = await listWarrantyItems({ expenseId: expense.expenseId });
+                      setWarrantyItems(wRes.items || []);
+                      setSuccessMsg("Added item to Warranty Vault.");
+                    } catch (err) {
+                      setError(err.message || "Failed to add warranty item.");
+                    } finally {
+                      setAddingWarranty(false);
+                    }
+                  }}
+                >
+                  {addingWarranty ? "Adding..." : "Add to warranty vault"}
+                </button>
+              </div>
+            </div>
 
             {(expense.editHistory || []).length > 0 && (
               <div style={{ marginTop: "1.5rem" }}>
