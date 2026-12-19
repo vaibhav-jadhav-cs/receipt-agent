@@ -2176,6 +2176,112 @@ Resources:
             ScheduleExpression: "cron(0 9 1 * ? *)"
             ScheduleExpressionTimezone: "Asia/Kolkata"
             Description: Trigger previous-month summary generation and email on the 1st of each month at 09:00 IST.
+
+  MonthlySummaryApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-monthly-summary-api"
+      CodeUri: backend/functions/monthly_summary/
+      Timeout: 25
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Synchronous /reports/monthly and /reports/monthly/send endpoints bounded cleanly under API Gateway 30s limit.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+          MONTHLY_SUMMARIES_TABLE: !Ref MonthlySummariesTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          BUDGETS_TABLE: !Ref BudgetsTable
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          INSIGHTS_TABLE: !Ref InsightsTable
+          SENDER_EMAIL: !Ref SenderEmail
+          SES_REGION: !Ref SesRegion
+          FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          CATEGORIZER_MODEL_ID: !Ref CategorizerModelId
+          CHAT_MODEL_ID: !Ref ChatModelId
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowQueryExpensesForMonthlyReportApi
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowManageMonthlySummaries
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource: !GetAtt MonthlySummariesTable.Arn
+            - Sid: AllowReadWriteOwnUserPrefs
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowReadSupportingTablesForSummary
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BudgetsTable.Arn
+                - !GetAtt WarrantyItemsTable.Arn
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt InsightsTable.Arn
+            - Sid: AllowRateLimitOnDemandMonthlySend
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeNarrativeModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports direct foundation models and cross-region inference profiles.
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+            - !If
+              - HasSenderEmail
+              - Sid: AllowSendMonthlySummaryViaSesScoped
+                Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: !Sub "arn:${AWS::Partition}:ses:${SesRegion}:${AWS::AccountId}:identity/${SenderEmail}"
+                Condition:
+                  StringEquals:
+                    ses:FromAddress: !Ref SenderEmail
+              - !Ref "AWS::NoValue"
+      Events:
         ListOrGetMonthlyReports:
           Type: HttpApi
           Properties:

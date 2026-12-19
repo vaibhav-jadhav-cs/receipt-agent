@@ -103,7 +103,7 @@ def _process_accountant_pack_job(user_id: str, job_id: str, job: dict[str, Any])
             now_iso=utc_now_iso(),
         )
 
-    with tempfile.TemporaryDirectory(dir="/tmp" if os.path.isdir("/tmp") else None) as tmp_dir:
+    with tempfile.TemporaryDirectory() as tmp_dir:
         zip_path = os.path.join(tmp_dir, file_name)
         meta = build_accountant_pack_zip_to_path(
             output_zip_path=zip_path,
@@ -169,7 +169,7 @@ def _process_data_export_job(user_id: str, job_id: str) -> None:
     table_counts: dict[str, int] = {}
     uploaded_files_count = 0
 
-    with tempfile.TemporaryDirectory(dir="/tmp" if os.path.isdir("/tmp") else None) as tmp_dir:
+    with tempfile.TemporaryDirectory() as tmp_dir:
         zip_path = os.path.join(tmp_dir, file_name)
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
             total_tbls = max(1, len(registered))

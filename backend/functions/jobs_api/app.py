@@ -64,8 +64,8 @@ def _handle_create_accountant_pack(
     event: dict[str, Any],
     request_id: str | None,
 ) -> dict[str, Any]:
-    raw_body = (event.get("body") or "").strip()
-    if raw_body:
+    raw_body = event.get("body")
+    if raw_body is not None and raw_body != "":
         try:
             payload = parse_json_body(event)
         except ValueError as exc:

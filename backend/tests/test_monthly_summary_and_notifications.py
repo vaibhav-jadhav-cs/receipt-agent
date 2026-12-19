@@ -479,7 +479,7 @@ def test_api_isolation_recipient_block_rate_limits_and_template_iam(monkeypatch:
         )
 
     tpl = yaml.load(TEMPLATE_PATH.read_text(encoding="utf-8"), Loader=_CfnLoader)
-    for fn_name in ("UserPrefsFunction", "DailyRemindersFunction", "MonthlySummaryFunction"):
+    for fn_name in ("UserPrefsFunction", "DailyRemindersFunction", "MonthlySummaryFunction", "MonthlySummaryApiFunction"):
         stmts = tpl["Resources"][fn_name]["Properties"]["Policies"][0]["Statement"]
         ses_stmts = [s for s in stmts if isinstance(s, dict) and any("ses:" in a for a in s.get("Action", []))]
         if not ses_stmts:

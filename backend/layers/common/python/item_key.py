@@ -302,7 +302,7 @@ def normalize_line_item(raw_name: str, *, noise_tokens: frozenset[str] | None = 
     if dedup_tokens:
         item_key = "-".join(dedup_tokens)[:64].strip("-")
     elif raw_clean:
-        item_key = f"item-{hashlib.sha1(raw_clean.encode('utf-8')).hexdigest()[:10]}"
+        item_key = f"item-{hashlib.sha1(raw_clean.encode('utf-8'), usedforsecurity=False).hexdigest()[:10]}"
     else:
         item_key = ""
 

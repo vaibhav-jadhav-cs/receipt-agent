@@ -51,6 +51,14 @@ from validation import is_missing_gst_breakup
 INDIAN_CURRENCY_FORMAT = '[>=100000]##,##,##0.00;#,##0.00'
 _FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _QUANT_2DP = Decimal("0.01")
+_INVALID_XML_SURROGATE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]")
+
+
+def _clean_export_str(val: Any) -> str:
+    """Strip lone UTF-16 surrogates and illegal XML control chars from untrusted export strings."""
+    if val is None:
+        return ""
+    return _INVALID_XML_SURROGATE_RE.sub("", str(val))
 
 
 def sanitize_filename_part(raw: str) -> str:
@@ -65,7 +73,7 @@ def sanitize_csv_text(val: Any) -> str:
     """
     if val is None:
         return ""
-    text = str(val)
+    text = _clean_export_str(val)
     if text.startswith(_FORMULA_TRIGGER_PREFIXES):
         return f"'{text}"
     return text
@@ -313,15 +321,16 @@ def build_csv_bytes(items: list[dict[str, Any]]) -> bytes:
             ]
         )
 
-    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return ("\ufeff" + buf.getvalue()).encode("utf-8", errors="replace")
 
 
 def _write_text_cell(ws: Any, row: int, col: int, value: Any, *, bold: bool = False) -> Any:
     cell = ws.cell(row=row, column=col)
-    if value is None or value == "":
+    cleaned = _clean_export_str(value)
+    if cleaned == "":
         cell.value = None
     else:
-        cell.value = str(value)
+        cell.value = cleaned
         # Always force literal string type so values like "=HYPERLINK(...)" never evaluate as formulas.
         cell.data_type = "s"
     if bold:

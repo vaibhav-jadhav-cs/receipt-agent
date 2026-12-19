@@ -2,7 +2,7 @@
 
 Generated automatically by `scripts/iam_audit.py` from `template.yaml`.
 
-- **Total policy statements audited:** 133
+- **Total policy statements audited:** 140
 - **Policy violations:** 0
 - **Approved `Resource: "*"` exceptions (AWS service limitations):**
   1. `ExtractTextractFunction` (`AllowTextractAnalyzeExpense`): `textract:AnalyzeExpense` does not support resource-level ARN scoping.
@@ -91,6 +91,13 @@ Generated automatically by `scripts/iam_audit.py` from `template.yaml`.
 | `MarkUploadedFunction` | `AllowCheckUserDeletionStatus` | `dynamodb:GetItem` | `!GetAtt:UserPrefsTable.Arn` |
 | `MarkUploadedFunction` | `AllowUpdateReceiptStatus` | `dynamodb:UpdateItem` | `!GetAtt:ReceiptsTable.Arn` |
 | `MarkUploadedFunction` | `AllowStartProcessReceiptExecution` | `states:StartExecution` | `!Ref:ProcessReceiptStateMachine` |
+| `MonthlySummaryApiFunction` | `AllowQueryExpensesForMonthlyReportApi` | `dynamodb:Query` | `!GetAtt:ExpensesTable.Arn; !Sub:${ExpensesTable.Arn}/index/ByDate` |
+| `MonthlySummaryApiFunction` | `AllowManageMonthlySummaries` | `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:Query` | `!GetAtt:MonthlySummariesTable.Arn` |
+| `MonthlySummaryApiFunction` | `AllowReadWriteOwnUserPrefs` | `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem` | `!GetAtt:UserPrefsTable.Arn` |
+| `MonthlySummaryApiFunction` | `AllowReadSupportingTablesForSummary` | `dynamodb:Query` | `!GetAtt:BudgetsTable.Arn; !GetAtt:WarrantyItemsTable.Arn; !GetAtt:PriceItemsTable.Arn; !GetAtt:PriceObservationsTable.Arn; !GetAtt:InsightsTable.Arn` |
+| `MonthlySummaryApiFunction` | `AllowRateLimitOnDemandMonthlySend` | `dynamodb:UpdateItem` | `!GetAtt:UsageCountersTable.Arn` |
+| `MonthlySummaryApiFunction` | `AllowInvokeNarrativeModel` | `bedrock:InvokeModel` | `!Sub:arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ChatModelId}; !Sub:arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ChatModelId}; !Sub:arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*; !Sub:arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*; !Sub:arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*` |
+| `MonthlySummaryApiFunction` | `AllowReadGeminiApiKeyFromSsm` | `ssm:GetParameter` | `!Sub:arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}` |
 | `MonthlySummaryFunction` | `AllowQueryAndScanExpensesForMonthlySummary` | `dynamodb:Query`, `dynamodb:Scan` | `!GetAtt:ExpensesTable.Arn; !Sub:${ExpensesTable.Arn}/index/ByDate` |
 | `MonthlySummaryFunction` | `AllowManageMonthlySummaries` | `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:Query` | `!GetAtt:MonthlySummariesTable.Arn` |
 | `MonthlySummaryFunction` | `AllowReadScanAndUpdateUserPrefs` | `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:Scan` | `!GetAtt:UserPrefsTable.Arn` |
