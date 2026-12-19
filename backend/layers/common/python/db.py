@@ -514,6 +514,24 @@ def increment_daily_agent_counter(
     )
 
 
+def increment_daily_voice_edit_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily voice-edit counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"VOICE_EDIT#{utc_date_str}",
+        "voiceEditCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
 _GSI_KEY_ATTRS = frozenset({"invoiceDate", "vendorKey", "dupHash"})
 
 

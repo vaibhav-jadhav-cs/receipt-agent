@@ -37,6 +37,12 @@ from db import (
     upsert_correction_rule,
 )
 from models import ValidationError
+from editable_fields import (
+    clean_optional_str,
+    parse_invoice_date,
+    parse_optional_money,
+    parse_optional_tax_money,
+)
 from organise import (
     normalize_tag,
     validate_client_project,
@@ -97,38 +103,9 @@ def _get_s3_client() -> Any:
     return boto3.client("s3", config=Config(signature_version="s3v4"))
 
 
-def _clean_optional_str(val: Any, field: str, max_len: int = 255) -> str | None:
-    if val is None:
-        return None
-    if not isinstance(val, str):
-        raise ValidationError("INVALID_FIELD", f"{field} must be a string or null.")
-    trimmed = val.strip()
-    if len(trimmed) > max_len:
-        raise ValidationError("INVALID_FIELD", f"{field} exceeds {max_len} characters.")
-    return trimmed or None
-
-
-def _parse_optional_money(val: Any, field: str) -> Decimal | None:
-    if val is None or val == "":
-        return None
-    if isinstance(val, bool):
-        raise ValidationError("INVALID_FIELD", f"{field} cannot be a boolean.")
-    parsed = parse_amount(str(val))
-    if parsed is None:
-        raise ValidationError("INVALID_AMOUNT", f"{field} must be a valid decimal amount.")
-    return parsed
-
-
-def _parse_optional_tax_money(val: Any, field: str) -> Decimal | None:
-    parsed = _parse_optional_money(val, field)
-    if parsed is None:
-        return None
-    if parsed < Decimal("0"):
-        raise ValidationError("INVALID_AMOUNT", f"{field} must be a non-negative amount.")
-    quantized = parsed.quantize(Decimal("0.01"))
-    if parsed != quantized:
-        raise ValidationError("INVALID_AMOUNT", f"{field} can have at most 2 decimal places.")
-    return quantized
+_clean_optional_str = clean_optional_str
+_parse_optional_money = parse_optional_money
+_parse_optional_tax_money = parse_optional_tax_money
 
 
 def _parse_line_items(raw_items: Any) -> list[dict[str, Any]]:
@@ -239,17 +216,7 @@ def _handle_patch_expense(
             elif field == "reimbursable":
                 new_val = validate_reimbursable(raw_val)
             elif field == "invoiceDate":
-                cleaned_date = _clean_optional_str(raw_val, "invoiceDate", 40)
-                if cleaned_date is None:
-                    new_val = None
-                else:
-                    parsed_date = parse_date(cleaned_date, date_order="DMY")
-                    if parsed_date is None:
-                        raise ValidationError(
-                            "INVALID_DATE",
-                            "invoiceDate must be a valid date (yyyy-mm-dd).",
-                        )
-                    new_val = parsed_date
+                new_val = parse_invoice_date(raw_val, "invoiceDate", allow_relative=False)
             elif field == "currency":
                 cleaned_cur = _clean_optional_str(raw_val, "currency", 10)
                 new_val = cleaned_cur.upper() if cleaned_cur else None

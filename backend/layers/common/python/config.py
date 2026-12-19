@@ -51,6 +51,15 @@ DEFAULT_BUDGET_ALERT_PERCENT: int = 80
 BUDGET_TOTAL_KEY: str = "__TOTAL__"
 TAGS_CACHE_TTL_SECONDS: float = 60.0
 
+# Feature 3: Speak-to-fix Voice Edit configuration
+VOICE_EDIT_MAX_TRANSCRIPT_CHARS: int = 500
+VOICE_EDIT_ALLOWED_LOCALES: tuple[str, ...] = ("en-IN", "hi-IN", "auto")
+VOICE_EDIT_MAX_TAG_OPS: int = 5
+VOICE_EDIT_CONFIDENCE_CHECK_THRESHOLD: float = 0.6
+VOICE_EDIT_MAX_TOKENS: int = 512
+VOICE_EDIT_TIMEOUT_SECONDS: float = 20.0
+DEFAULT_VOICE_EDITS_PER_USER_PER_DAY: int = 100
+
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
 SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")
 LLM_FALLBACK_FAILED_CODE: str = "LLM_FALLBACK_FAILED"
@@ -282,3 +291,19 @@ def get_gemini_model_id() -> str:
 
 def get_gemini_api_key_param() -> str:
     return os.environ.get("GEMINI_API_KEY_PARAM", "").strip()
+
+
+def get_voice_edits_per_user_per_day() -> int:
+    raw = os.environ.get("VOICE_EDITS_PER_USER_PER_DAY", str(DEFAULT_VOICE_EDITS_PER_USER_PER_DAY)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_VOICE_EDITS_PER_USER_PER_DAY
+
+
+def get_voice_edit_model_id() -> str:
+    return (
+        os.environ.get("VOICE_EDIT_MODEL_ID", "").strip()
+        or os.environ.get("CHAT_MODEL_ID", "").strip()
+        or os.environ.get("CATEGORIZER_MODEL_ID", "").strip()
+    )

@@ -8,6 +8,7 @@ import {
 } from "../api/client";
 import CategoryBadge from "../components/CategoryBadge";
 import RecategorizeDialog from "../components/RecategorizeDialog";
+import SpeakToFix from "../components/SpeakToFix";
 import { validateExpenseForm } from "../utils/validation";
 
 function toFormState(expense) {
@@ -441,6 +442,20 @@ export default function ExpenseReview({
 
           <div className="extracted-pane">
             <h3>Edit &amp; Confirm</h3>
+            <SpeakToFix
+              expense={expense}
+              onApplied={(updated) => {
+                setDetail((prev) => (prev ? { ...prev, expense: updated } : prev));
+                setForm(toFormState(updated));
+                setConflictMsg("");
+                setError("");
+                setSuccessMsg(`Voice edit applied! Status is now ${updated.status}.`);
+                if (typeof onRefreshCounts === "function") {
+                  onRefreshCounts();
+                }
+              }}
+              onReloadExpense={loadExpense}
+            />
             <form onSubmit={handleSave} className="form-stack" noValidate>
               <div className="field">
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>

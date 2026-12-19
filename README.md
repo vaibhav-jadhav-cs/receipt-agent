@@ -253,3 +253,29 @@ Pass `--apply` only after reviewing the dry-run summary to write updates to Dyna
 - **How "Spent" Is Defined:** `spent` sums only `VALIDATED` and `CONFIRMED` expenses inside the selected `YYYY-MM` month (`Asia/Kolkata` boundaries) matching that budget's currency (never mixes currencies). Excluded `NEEDS_REVIEW` expenses are counted in `unreviewedCount` / `excludedNeedsReviewCount`.
 - **Projections:** `projectedMonthEnd` is calculated using simple daily run-rate (`spent / elapsedDays * daysInMonth`) **for the current month only** (returned `null` for past/future months) and is explicitly labelled as an estimate.
 - **Budget Insights:** `compute_insights` (nightly + `POST /insights/refresh`) deterministically creates idempotent `BUDGET_NEAR` (`>= alertAtPercent`) and `BUDGET_EXCEEDED` (`>= 100%`) insights keyed per `(budgetKey, month, type)`. Dismissed insights stay dismissed, while crossing from `NEAR` to `EXCEEDED` raises a new `BUDGET_EXCEEDED` insight. Email alert delivery is marked as an extension point in `compute_insights/app.py`.
+
+---
+
+## Feature 3: Speak-to-Fix Voice & Command Edits
+
+### 1. How Speak-to-Fix Works
+1. **Single-Source Registry (`editable_fields.py`):** Defines every voice-editable field (`total`, `invoiceDate`, `vendorName`, `category`, `expenseType`, `clientProject`, `reimbursable`, `tags` via `addTags`/`removeTags`, `taxableValue`, `cgst`, `sgst`, `igst`, `cess`). Both the AI structured-output schema/prompt and server validation read from this registry and reuse existing `PATCH` validators. `notes` and `lineItems` are excluded and never sent to any LLM.
+2. **Propose-Only Backend (`POST /expenses/{expenseId}/voice-edit`):** Read-only on `ExpensesTable` (`dynamodb:GetItem` only). Returns `{ baseVersion, source, patch, unrecognised, warnings, message? }` without modifying the expense.
+3. **Interactive Diff & Undo (`Review` page & `Expenses` Organise modal):** The UI displays a diff table (current vs proposed, confidence, `"Check required"` flags for `< 0.6` confidence or `> 10x`/sign-change total shifts). Nothing saves until the user taps **Apply selected**, which submits through existing `PATCH /expenses/{expenseId}` with `baseVersion` (handling `409` conflicts with reload + **Retry Apply**). After applying, an **Undo (30s)** action restores prior values via `PATCH`.
+
+### 2. AI Mode + Deterministic Rules Fallback
+- **AI mode (`ai`):** Uses `llm_provider.invoke_structured_text_tool` (Bedrock default or Gemini when `LlmProvider=gemini`) with `temperature=0`, Asia/Kolkata date context, English/Hinglish/Devanagari Hindi number words & relative dates (`kal`, `parso`, `last Friday`, `12 March`), untrusted-transcript injection guardrails, `difflib` (`cutoff=0.8`) category suggestions into `unrecognised`, and conflict detection.
+- **Rules fallback (`rules`):** If the LLM provider is unconfigured, throttled, times out, returns invalid output, or hits `VOICE_EDITS_PER_USER_PER_DAY`, the endpoint automatically falls back to deterministic English/digit command parsing (`"AI unavailable, simple commands only"`) instead of failing the request.
+
+### 3. Privacy & Limits
+- **Browser speech privacy:** When you click the microphone button, your browser's `SpeechRecognition` / `webkitSpeechRecognition` service may send audio to the browser vendor's speech recognition service. Receipt Agent only receives the editable text transcript. On unsupported browsers (such as Firefox), the microphone control is hidden and the text command box remains available.
+- **Server privacy:** Raw transcripts, proposed patch values, `notes`, and `lineItems` are never logged.
+- **Limits:** Transcript `1–500` characters, locales `en-IN | hi-IN | auto`, max `5` tag operations per utterance, `VOICE_EDITS_PER_USER_PER_DAY` default `100` (SAM parameter `VoiceEditsPerUserPerDay`), Lambda timeout `24 s`.
+
+### 4. Voice Edit Evaluation Harness (Manual, Uses Live LLM Provider)
+Evaluate `42` utterances (English, romanised Hinglish, Devanagari Hindi, relative dates, ASR noise, and negative/prompt-injection fixtures) in `backend/tests/eval/voice_edit_cases.json`:
+```powershell
+.\.venv\Scripts\python.exe scripts\eval_voice_edit.py --provider gemini --model-id gemini-2.5-flash --profile receipt-dev --region us-east-1
+```
+It reports field-level accuracy, negative false-positive rate, per-locale breakdown, and token usage.
+

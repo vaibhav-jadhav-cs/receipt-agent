@@ -126,6 +126,13 @@ export async function confirmExpense(expenseId, { force = false, version } = {})
   });
 }
 
+export async function proposeVoiceEdit(expenseId, { transcript, locale = "en-IN" }) {
+  return apiFetch(`/expenses/${encodeURIComponent(expenseId)}/voice-edit`, {
+    method: "POST",
+    body: JSON.stringify({ transcript, locale }),
+  });
+}
+
 export async function recategorizeExpenses({ vendorKey, category, dryRun = true }) {
   return apiFetch("/expenses/recategorize", {
     method: "POST",

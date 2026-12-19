@@ -65,6 +65,12 @@ Parameters:
     MinValue: 1
     Description: Maximum number of chat assistant messages per user per UTC day.
 
+  VoiceEditsPerUserPerDay:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: Maximum number of AI voice-edit proposals per user per UTC day.
+
   SpendSpikeMinAmount:
     Type: String
     Default: "2000"
@@ -921,6 +927,80 @@ Resources:
             ApiId: !Ref ReceiptApi
             Path: /chat/sessions/{id}
             Method: DELETE
+
+  VoiceEditFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-voice-edit"
+      CodeUri: backend/functions/voice_edit/
+      Timeout: 24
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Propose validated structured expense edits from voice/text transcripts (read-only on Expenses).
+      Environment:
+        Variables:
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          CHAT_MODEL_ID: !Ref ChatModelId
+          EXPENSES_TABLE: !Ref ExpensesTable
+          CATEGORIES_TABLE: !Ref CategoriesTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          VOICE_EDITS_PER_USER_PER_DAY: !Ref VoiceEditsPerUserPerDay
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadExpenseOnly
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt ExpensesTable.Arn
+            - Sid: AllowReadSeedUserCategories
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+              Resource: !GetAtt CategoriesTable.Arn
+            - Sid: AllowIncrementVoiceEditCounter
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeVoiceEditModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports both direct foundation-model IDs and cross-region inference profiles.
+              # Cross-region inference profiles (e.g. us.amazon.* / us.anthropic.*) require
+              # permission on the inference-profile ARN in the caller region AND the routed
+              # destination foundation-model ARNs (where the geographic prefix is omitted).
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+      Events:
+        ProposeVoiceEdit:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/{expenseId}/voice-edit
+            Method: POST
 
   ComputeInsightsFunction:
     Type: AWS::Serverless::Function

@@ -19,6 +19,7 @@ from config import (
     get_gemini_api_key_param,
     get_gemini_model_id,
     get_llm_provider,
+    get_voice_edit_model_id,
 )
 from utils import redact_sensitive_text
 
@@ -104,7 +105,7 @@ def resolve_provider_and_model(
 ) -> tuple[str, str]:
     """
     Resolve active provider ('bedrock' default or 'gemini') and model ID for a role
-    ('vision', 'categorizer', or 'chat').
+    ('vision', 'categorizer', 'chat', or 'voice_edit').
     """
     provider = (provider_override or get_llm_provider()).strip().lower()
     if provider not in SUPPORTED_LLM_PROVIDERS:
@@ -124,6 +125,8 @@ def resolve_provider_and_model(
         return provider, get_categorizer_model_id()
     if role == "chat":
         return provider, get_chat_model_id()
+    if role == "voice_edit":
+        return provider, get_voice_edit_model_id()
     raise ValueError(f"Unknown LLM role '{role}'.")
 
 
@@ -247,16 +250,18 @@ def _create_gemini_client(api_key: str, *, timeout_ms: int = 25_000) -> Any:
     )
 
 
-def _call_gemini_vision_with_retry(
+def _call_gemini_tool_with_retry(
     *,
     model_id: str,
     system_prompt: str,
-    user_prompt: str,
-    content_type: str,
-    file_bytes: bytes,
+    contents: Any,
     tool_name: str,
     tool_description: str,
     json_schema: dict[str, Any],
+    temperature: float = 0.0,
+    max_output_tokens: int = 2048,
+    timeout_ms: int = 25_000,
+    error_context: str = "Gemini",
     gemini_client: Any = None,
     ssm_client_factory: Callable[[], Any] | None = None,
     max_attempts: int = 3,
@@ -265,7 +270,7 @@ def _call_gemini_vision_with_retry(
     from google.genai import types
 
     api_key = "" if gemini_client is not None else get_gemini_api_key(ssm_client_factory=ssm_client_factory)
-    client = gemini_client or _create_gemini_client(api_key)
+    client = gemini_client or _create_gemini_client(api_key, timeout_ms=timeout_ms)
 
     func_decl = types.FunctionDeclaration(
         name=tool_name,
@@ -274,8 +279,9 @@ def _call_gemini_vision_with_retry(
     )
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
-        temperature=0.0,
-        max_output_tokens=2048,
+        temperature=temperature,
+        # Respect thinking/flash model minimum output budget so tool calls aren't truncated.
+        max_output_tokens=max(max_output_tokens, 2048),
         tools=[types.Tool(function_declarations=[func_decl])],
         tool_config=types.ToolConfig(
             function_calling_config=types.FunctionCallingConfig(
@@ -284,10 +290,6 @@ def _call_gemini_vision_with_retry(
             )
         ),
     )
-    contents = [
-        types.Part.from_bytes(data=file_bytes, mime_type=content_type),
-        user_prompt,
-    ]
 
     response: Any = None
     for attempt in range(max_attempts):
@@ -303,7 +305,7 @@ def _call_gemini_vision_with_retry(
                 sleep_fn(random.uniform(0.2, 0.8 * (2**attempt)))
                 continue
             raise RuntimeError(
-                f"Gemini vision call failed ({safe_llm_error_code(exc)}): "
+                f"{error_context} call failed ({safe_llm_error_code(exc)}): "
                 f"{redact_error_message(exc, [api_key])}"
             ) from exc
 
@@ -351,6 +353,79 @@ def _call_gemini_vision_with_retry(
             "totalTokens": tot_tok,
         },
     }
+
+
+def _call_bedrock_converse_with_retry(
+    *,
+    model_id: str,
+    system_prompt: str,
+    content_blocks: list[dict[str, Any]],
+    tool_config: dict[str, Any],
+    temperature: float = 0.0,
+    max_tokens: int = 1024,
+    bedrock_client: Any = None,
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    client = bedrock_client or _get_bedrock_client()
+    converse_kwargs = {
+        "modelId": model_id,
+        "system": [{"text": system_prompt}],
+        "messages": [{"role": "user", "content": content_blocks}],
+        "inferenceConfig": {
+            "temperature": temperature,
+            "maxTokens": max_tokens,
+        },
+        "toolConfig": tool_config,
+    }
+    for attempt in range(max_attempts):
+        try:
+            return client.converse(**converse_kwargs)
+        except ClientError as exc:
+            if is_retryable_llm_error(exc) and attempt < max_attempts - 1:
+                sleep_fn(random.uniform(0.2, 0.8 * (2**attempt)))
+                continue
+            raise
+    raise RuntimeError("Bedrock retries exhausted.")
+
+
+def _call_gemini_vision_with_retry(
+    *,
+    model_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    content_type: str,
+    file_bytes: bytes,
+    tool_name: str,
+    tool_description: str,
+    json_schema: dict[str, Any],
+    gemini_client: Any = None,
+    ssm_client_factory: Callable[[], Any] | None = None,
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    from google.genai import types
+
+    contents = [
+        types.Part.from_bytes(data=file_bytes, mime_type=content_type),
+        user_prompt,
+    ]
+    return _call_gemini_tool_with_retry(
+        model_id=model_id,
+        system_prompt=system_prompt,
+        contents=contents,
+        tool_name=tool_name,
+        tool_description=tool_description,
+        json_schema=json_schema,
+        temperature=0.0,
+        max_output_tokens=2048,
+        timeout_ms=25_000,
+        error_context="Gemini vision",
+        gemini_client=gemini_client,
+        ssm_client_factory=ssm_client_factory,
+        max_attempts=max_attempts,
+        sleep_fn=sleep_fn,
+    )
 
 
 def invoke_vision_extraction(
@@ -401,35 +476,95 @@ def invoke_vision_extraction(
         )
         return provider, model_id, resp
 
-    client = bedrock_client or _get_bedrock_client()
-    converse_kwargs = {
-        "modelId": model_id,
-        "system": [{"text": system_prompt}],
-        "messages": [
+    resp = _call_bedrock_converse_with_retry(
+        model_id=model_id,
+        system_prompt=system_prompt,
+        content_blocks=[media_block, {"text": user_prompt}],
+        tool_config=tool_config,
+        temperature=0.0,
+        max_tokens=1024,
+        bedrock_client=bedrock_client,
+        max_attempts=max_attempts,
+        sleep_fn=sleep_fn,
+    )
+    return provider, model_id, resp
+
+
+def invoke_structured_text_tool(
+    *,
+    role: str = "voice_edit",
+    system_prompt: str,
+    user_prompt: str,
+    tool_name: str,
+    tool_description: str,
+    json_schema: dict[str, Any],
+    tool_config: dict[str, Any] | None = None,
+    max_tokens: int = 512,
+    temperature: float = 0.0,
+    request_timeout_seconds: float | None = None,
+    provider_override: str | None = None,
+    model_id_override: str | None = None,
+    bedrock_client: Any = None,
+    gemini_client: Any = None,
+    ssm_client_factory: Callable[[], Any] | None = None,
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, str, dict[str, Any]]:
+    """
+    Invoke the active LLM provider ('bedrock' default or 'gemini') for structured
+    text-to-tool JSON output with temperature 0 and backoff retries.
+    """
+    provider, model_id = resolve_provider_and_model(
+        role,
+        provider_override=provider_override,
+        model_id_override=model_id_override,
+    )
+    if not model_id or model_id.startswith("PLACEHOLDER"):
+        raise ValueError(f"Model ID is not configured for provider '{provider}' role '{role}'.")
+
+    if provider == "gemini":
+        timeout_ms = max(10_000, int((request_timeout_seconds or 18.0) * 1000))
+        resp = _call_gemini_tool_with_retry(
+            model_id=model_id,
+            system_prompt=system_prompt,
+            contents=user_prompt,
+            tool_name=tool_name,
+            tool_description=tool_description,
+            json_schema=json_schema,
+            temperature=temperature,
+            max_output_tokens=max_tokens,
+            timeout_ms=timeout_ms,
+            error_context=f"Gemini {role}",
+            gemini_client=gemini_client,
+            ssm_client_factory=ssm_client_factory,
+            max_attempts=max_attempts,
+            sleep_fn=sleep_fn,
+        )
+        return provider, model_id, resp
+
+    effective_tool_config = tool_config or {
+        "tools": [
             {
-                "role": "user",
-                "content": [
-                    media_block,
-                    {"text": user_prompt},
-                ],
+                "toolSpec": {
+                    "name": tool_name,
+                    "description": tool_description,
+                    "inputSchema": {"json": json_schema},
+                }
             }
-        ],
-        "inferenceConfig": {
-            "temperature": 0,
-            "maxTokens": 1024,
-        },
-        "toolConfig": tool_config,
+        ]
     }
-    for attempt in range(max_attempts):
-        try:
-            resp = client.converse(**converse_kwargs)
-            return provider, model_id, resp
-        except ClientError as exc:
-            if is_retryable_llm_error(exc) and attempt < max_attempts - 1:
-                sleep_fn(random.uniform(0.2, 0.8 * (2**attempt)))
-                continue
-            raise
-    raise RuntimeError("Bedrock vision retries exhausted.")
+    resp = _call_bedrock_converse_with_retry(
+        model_id=model_id,
+        system_prompt=system_prompt,
+        content_blocks=[{"text": user_prompt}],
+        tool_config=effective_tool_config,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        bedrock_client=bedrock_client,
+        max_attempts=max_attempts,
+        sleep_fn=sleep_fn,
+    )
+    return provider, model_id, resp
 
 
 def warm_up_cold_start() -> None:

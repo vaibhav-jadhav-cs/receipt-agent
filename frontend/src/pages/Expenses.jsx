@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   bulkOrganiseExpenses,
   getCategories,
+  getExpenseDetail,
   listExpenses,
   listTags,
   recategorizeExpenses,
@@ -9,6 +10,7 @@ import {
 } from "../api/client";
 import CategoryBadge from "../components/CategoryBadge";
 import RecategorizeDialog from "../components/RecategorizeDialog";
+import SpeakToFix from "../components/SpeakToFix";
 
 const STATUS_OPTIONS = ["ALL", "NEEDS_REVIEW", "VALIDATED", "CONFIRMED"];
 const TYPE_OPTIONS = ["ALL", "BUSINESS", "PERSONAL", "UNSET"];
@@ -807,6 +809,39 @@ export default function Expenses({
             <h3 id="organise-dialog-title" style={{ marginTop: 0 }}>
               Organise: {organiseTarget.vendorName || organiseTarget.expenseId}
             </h3>
+            <SpeakToFix
+              expense={organiseTarget}
+              onApplied={(updated) => {
+                openOrganisePanel(updated);
+                setExpenses((prev) =>
+                  prev.map((item) => (item.expenseId === updated.expenseId ? updated : item))
+                );
+                setInfo("Applied voice edit.");
+                loadTagsAutocomplete();
+                if (typeof onCountsChange === "function") {
+                  listExpenses({ status: "NEEDS_REVIEW", limit: 1 })
+                    .then((r) => {
+                      if (r.counts) onCountsChange(r.counts);
+                    })
+                    .catch(() => {});
+                }
+              }}
+              onReloadExpense={async () => {
+                try {
+                  const detail = await getExpenseDetail(organiseTarget.expenseId);
+                  if (detail?.expense) {
+                    openOrganisePanel(detail.expense);
+                    setExpenses((prev) =>
+                      prev.map((item) =>
+                        item.expenseId === detail.expense.expenseId ? detail.expense : item
+                      )
+                    );
+                  }
+                } catch {
+                  // Ignore reload error; outer fetch will still refresh.
+                }
+              }}
+            />
             <form onSubmit={handleSaveOrganise} className="form-stack">
               <div className="field">
                 <label htmlFor="org-tag-input">Tags (max 10, 1–30 chars)</label>
