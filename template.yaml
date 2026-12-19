@@ -1,0 +1,1330 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Receipt Agent (Step 5) - Extraction, Bedrock vision fallback, deterministic validation,
+  Strands categorisation agent, analytics dashboard, read-only chat Q&A, and insights engine.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment name.
+
+  FrontendOrigin:
+    Type: String
+    Default: http://localhost:5173
+    Description: Allowed CORS origin for the frontend application.
+
+  BedrockModelId:
+    Type: String
+    Default: PLACEHOLDER_SET_BEDROCK_MODEL_ID
+    Description: >
+      Approved Amazon Bedrock vision model ID or cross-region inference profile ID
+      (e.g. us.amazon.nova-lite-v1:0 or us.anthropic.claude-3-5-sonnet-20241022-v2:0).
+
+  CategorizerModelId:
+    Type: String
+    Default: PLACEHOLDER_SET_CATEGORIZER_MODEL_ID
+    Description: >
+      Approved Amazon Bedrock text model ID or cross-region inference profile ID for
+      expense categorisation (e.g. us.amazon.nova-micro-v1:0 or us.anthropic.claude-3-5-haiku-20241022-v1:0).
+
+  ChatModelId:
+    Type: String
+    Default: PLACEHOLDER_SET_CHAT_MODEL_ID
+    Description: >
+      Approved Amazon Bedrock text/tool-use model ID or cross-region inference profile ID for
+      natural-language spend Q&A (e.g. us.amazon.nova-lite-v1:0 or us.anthropic.claude-3-5-haiku-20241022-v1:0).
+
+  ConfidenceThreshold:
+    Type: Number
+    Default: 80
+    MinValue: 0
+    MaxValue: 100
+    Description: Minimum confidence threshold (0-100) before triggering Bedrock fallback and LOW_CONFIDENCE_FIELD warnings.
+
+  MaxFallbackPerUserPerDay:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Maximum number of Bedrock vision fallback calls per user per UTC day.
+
+  MaxAgentCategorisationsPerUserPerDay:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: Maximum number of Strands agent Bedrock categorisation calls per user per UTC day.
+
+  MaxChatMessagesPerUserPerDay:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: Maximum number of chat assistant messages per user per UTC day.
+
+  SpendSpikeMinAmount:
+    Type: String
+    Default: "2000"
+    Description: Minimum monthly category spend (INR) required before triggering a SPEND_SPIKE insight.
+
+  NewVendorLargeThreshold:
+    Type: String
+    Default: "5000"
+    Description: Threshold amount (INR) for flagging a first-time vendor with NEW_VENDOR_LARGE.
+
+  MaxReceiptAgeDays:
+    Type: Number
+    Default: 730
+    MinValue: 1
+    Description: Maximum receipt age in days before raising DATE_TOO_OLD warning (default 730 = 2 years).
+
+  VendorFuzzyCutoff:
+    Type: String
+    Default: "0.92"
+    Description: Minimum difflib similarity ratio (0.0-1.0) for fuzzy vendor rule matching.
+
+  LlmProvider:
+    Type: String
+    Default: bedrock
+    AllowedValues:
+      - bedrock
+      - gemini
+    Description: Active LLM backend provider ('bedrock' default or 'gemini' temporary dev fallback).
+
+  GeminiModelId:
+    Type: String
+    Default: gemini-3.5-flash-lite
+    Description: >
+      Current fast stable Gemini model ID supporting text, image/PDF input, and function/tool calling
+      when LlmProvider=gemini (ignored when LlmProvider=bedrock).
+
+  GeminiApiKeyParamName:
+    Type: String
+    Default: /receipt-agent/dev/gemini-api-key
+    AllowedPattern: "^/[A-Za-z0-9_./-]+$"
+    Description: SSM Parameter Store SecureString name holding the Gemini API key (never the secret value).
+
+  GeminiApiKeyKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: Optional customer-managed KMS key ARN used to encrypt the SSM SecureString parameter (leave empty for default AWS-managed key).
+
+Conditions:
+  HasGeminiKmsKey: !Not [!Equals [!Ref GeminiApiKeyKmsKeyArn, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Handler: app.lambda_handler
+    Timeout: 10
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Layers:
+      - !Ref CommonLayer
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+        CONFIDENCE_THRESHOLD: !Ref ConfidenceThreshold
+        MAX_RECEIPT_AGE_DAYS: !Ref MaxReceiptAgeDays
+        VENDOR_FUZZY_CUTOFF: !Ref VendorFuzzyCutoff
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Storage: S3 Bucket for uploaded receipt files & processed Textract outputs
+  # ---------------------------------------------------------------------------
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Suspended
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - !Ref FrontendOrigin
+            AllowedMethods:
+              - PUT
+              - GET
+            AllowedHeaders:
+              - "*"
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: ExpireGeneratedExports
+            Status: Enabled
+            Prefix: exports/
+            ExpirationInDays: 1
+
+  # ---------------------------------------------------------------------------
+  # Storage: DynamoDB Tables (on-demand + PITR)
+  # ---------------------------------------------------------------------------
+  ReceiptsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-receipts"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: receiptId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: receiptId
+          KeyType: RANGE
+
+  ExpensesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-expenses"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: expenseId
+          AttributeType: S
+        - AttributeName: dupHash
+          AttributeType: S
+        # Temporarily commented out while ByDate is created (DynamoDB allows 1 GSI change per update):
+        # - AttributeName: vendorKey
+        #   AttributeType: S
+        - AttributeName: invoiceDate
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: expenseId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: ByDupHash
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: dupHash
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+        # Re-enable in a follow-up `sam deploy` after `ByDate` finishes creating:
+        # - IndexName: ByVendorKey
+        #   KeySchema:
+        #     - AttributeName: userId
+        #       KeyType: HASH
+        #     - AttributeName: vendorKey
+        #       KeyType: RANGE
+        #   Projection:
+        #     ProjectionType: ALL
+        - IndexName: ByDate
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: invoiceDate
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - receiptId
+              - status
+              - vendorName
+              - vendorKey
+              - category
+              - categorySource
+              - currency
+              - subtotal
+              - tax
+              - total
+              - gstin
+              - createdAt
+              - invoiceNumber
+              - isDemo
+
+  CategoriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-categories"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: categoryName
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: categoryName
+          KeyType: RANGE
+
+  CorrectionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      # Key changed from (userId, vendorName) to (userId, vendorKey) in Step 4;
+      # suffixed -v2 so CloudFormation performs replacement without TableName collision.
+      TableName: !Sub "receipt-agent-${Environment}-corrections-v2"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: vendorKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: vendorKey
+          KeyType: RANGE
+
+  UsageCountersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-usage-counters"
+      BillingMode: PAY_PER_REQUEST
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: counterKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: counterKey
+          KeyType: RANGE
+
+  ChatSessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-chat-sessions"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: sessionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: sessionId
+          KeyType: RANGE
+
+  InsightsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-insights"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: insightId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: insightId
+          KeyType: RANGE
+
+  # ---------------------------------------------------------------------------
+  # Authentication: Amazon Cognito User Pool & App Client (no client secret)
+  # ---------------------------------------------------------------------------
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "receipt-agent-${Environment}-users"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "receipt-agent-${Environment}-web-client"
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  # ---------------------------------------------------------------------------
+  # API Gateway HTTP API with Cognito JWT Authorizer
+  # ---------------------------------------------------------------------------
+  ReceiptApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref FrontendOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        MaxAge: 300
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${CognitoUserPool}"
+              audience:
+                - !Ref CognitoUserPoolClient
+
+  # ---------------------------------------------------------------------------
+  # Shared Lambda Layer
+  # ---------------------------------------------------------------------------
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "receipt-agent-${Environment}-common"
+      Description: Shared config, models, parsing, merge, validation, vendor_key, DB helpers, and logging.
+      ContentUri: backend/layers/common/
+      CompatibleRuntimes:
+        - python3.12
+      RetentionPolicy: Retain
+
+  StrandsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "receipt-agent-${Environment}-strands"
+      Description: Strands Agents SDK and Linux x86_64 compiled dependencies (built via scripts/build.ps1).
+      ContentUri: backend/layers/strands/
+      CompatibleRuntimes:
+        - python3.12
+      CompatibleArchitectures:
+        - x86_64
+      RetentionPolicy: Retain
+
+  # ---------------------------------------------------------------------------
+  # API & Starter Lambda Functions (Least-Privilege IAM)
+  # ---------------------------------------------------------------------------
+  PresignUploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-presign-upload"
+      CodeUri: backend/functions/presign_upload/
+      Description: Validate upload metadata, create UPLOADING record, return presigned S3 PUT URL.
+      Environment:
+        Variables:
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowPutReceiptUploadsOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${ReceiptsBucket.Arn}/uploads/*"
+            - Sid: AllowCreateReceiptRecord
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt ReceiptsTable.Arn
+      Events:
+        PresignPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /receipts/presign
+            Method: POST
+
+  ListReceiptsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-list-receipts"
+      CodeUri: backend/functions/list_receipts/
+      Description: Query caller receipts from DynamoDB ordered newest first.
+      Environment:
+        Variables:
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowQueryUserReceipts
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt ReceiptsTable.Arn
+      Events:
+        ListGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /receipts
+            Method: GET
+
+  GetReceiptFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-get-receipt"
+      CodeUri: backend/functions/get_receipt/
+      Description: Fetch a single receipt, its expense, and a presigned GET URL for the original file.
+      Environment:
+        Variables:
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowGetReceiptAndExpense
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt ExpensesTable.Arn
+            - Sid: AllowReadOriginalUpload
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ReceiptsBucket.Arn}/uploads/*"
+      Events:
+        GetReceipt:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /receipts/{receiptId}
+            Method: GET
+
+  ListExpensesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-list-expenses"
+      CodeUri: backend/functions/list_expenses/
+      Description: Query caller expenses with optional status, category, and categorySource filters.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowQueryUserExpenses
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt ExpensesTable.Arn
+      Events:
+        ListExpenses:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses
+            Method: GET
+
+  ReviewApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-review-api"
+      CodeUri: backend/functions/review_api/
+      Timeout: 20
+      Description: Expense detail, optimistic-locked edit, confirm, and bulk recategorize endpoints.
+      Environment:
+        Variables:
+          RECEIPTS_BUCKET: !Sub "receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}"
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          CORRECTIONS_TABLE: !Ref CorrectionsTable
+          CATEGORIES_TABLE: !Ref CategoriesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowExpenseReadWriteAndBatch
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+                - dynamodb:BatchWriteItem
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDupHash"
+                - !Sub "${ExpensesTable.Arn}/index/ByVendorKey"
+            - Sid: AllowGetReceiptMetadata
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt ReceiptsTable.Arn
+            - Sid: AllowReadWriteCategories
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+              Resource: !GetAtt CategoriesTable.Arn
+            - Sid: AllowReadWriteCorrections
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt CorrectionsTable.Arn
+            - Sid: AllowPresignOriginalReceipt
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+      Events:
+        GetExpenseDetail:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/{expenseId}
+            Method: GET
+        PatchExpense:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/{expenseId}
+            Method: PATCH
+        ConfirmExpense:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/{expenseId}/confirm
+            Method: POST
+        RecategorizeExpenses:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/recategorize
+            Method: POST
+
+  CategoriesApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-categories-api"
+      CodeUri: backend/functions/categories_api/
+      Description: Manage user categories (with lazy default seeding) and learned vendor rules.
+      Environment:
+        Variables:
+          CATEGORIES_TABLE: !Ref CategoriesTable
+          CORRECTIONS_TABLE: !Ref CorrectionsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowManageUserCategories
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt CategoriesTable.Arn
+            - Sid: AllowManageUserRules
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:DeleteItem
+              Resource: !GetAtt CorrectionsTable.Arn
+            - Sid: AllowCheckAndReassignExpensesCategory
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ExpensesTable.Arn
+      Events:
+        GetCategories:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /categories
+            Method: GET
+        CreateCategory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /categories
+            Method: POST
+        DeleteCategory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /categories/{name}
+            Method: DELETE
+        ListRules:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /rules
+            Method: GET
+        DeleteRule:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /rules/{vendorKey}
+            Method: DELETE
+
+  AnalyticsApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-analytics-api"
+      CodeUri: backend/functions/analytics_api/
+      Timeout: 15
+      MemorySize: 256
+      Description: Analytics dashboard summary and GST extracted tax endpoints using ByDate GSI.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadExpensesAnalytics
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+      Events:
+        GetAnalyticsSummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /analytics/summary
+            Method: GET
+        GetAnalyticsGst:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /analytics/gst
+            Method: GET
+
+  ExportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-export"
+      CodeUri: backend/functions/export/
+      Timeout: 28
+      MemorySize: 1024
+      Description: Export expenses and GST register to CSV or Excel (.xlsx) via presigned S3 download.
+      Environment:
+        Variables:
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadExpensesForExport
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowWriteAndPresignExportsPrefixOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/exports/*"
+      Events:
+        ExportPreview:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /exports/preview
+            Method: GET
+        GenerateExport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /exports
+            Method: GET
+
+  ChatAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-chat-agent"
+      CodeUri: backend/functions/chat_agent/
+      Timeout: 25
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Read-only Strands Q&A agent on Bedrock with closure-bound user isolation and ChatSessions memory.
+      Environment:
+        Variables:
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          CHAT_MODEL_ID: !Ref ChatModelId
+          EXPENSES_TABLE: !Ref ExpensesTable
+          CHAT_SESSIONS_TABLE: !Ref ChatSessionsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          MAX_CHAT_MESSAGES_PER_USER_PER_DAY: !Ref MaxChatMessagesPerUserPerDay
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadExpensesOnly
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:GetItem
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+                - !Sub "${ExpensesTable.Arn}/index/ByVendorKey"
+            - Sid: AllowManageChatSessions
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt ChatSessionsTable.Arn
+            - Sid: AllowIncrementChatDailyCounter
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeChatModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports both direct foundation-model IDs and cross-region inference profiles.
+              # Cross-region inference profiles (e.g. us.amazon.* / us.anthropic.*) require
+              # permission on the inference-profile ARN in the caller region AND the routed
+              # destination foundation-model ARNs (where the geographic prefix is omitted).
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+      Events:
+        PostChat:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /chat
+            Method: POST
+        GetChatSession:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /chat/sessions/{id}
+            Method: GET
+        DeleteChatSession:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /chat/sessions/{id}
+            Method: DELETE
+
+  ComputeInsightsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-compute-insights"
+      CodeUri: backend/functions/compute_insights/
+      Timeout: 29
+      MemorySize: 512
+      Description: Deterministic insights engine (scheduled nightly + GET/refresh/dismiss endpoints).
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+          INSIGHTS_TABLE: !Ref InsightsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          SPEND_SPIKE_MIN_AMOUNT: !Ref SpendSpikeMinAmount
+          NEW_VENDOR_LARGE_THRESHOLD: !Ref NewVendorLargeThreshold
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadExpensesForInsights
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowReadWriteInsights
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt InsightsTable.Arn
+            - Sid: AllowRateLimitInsightsRefresh
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+      Events:
+        GetInsights:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /insights
+            Method: GET
+        RefreshInsights:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /insights/refresh
+            Method: POST
+        DismissInsight:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /insights/{id}/dismiss
+            Method: POST
+        NightlyInsightsSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: "cron(30 18 * * ? *)"
+            Description: Run deterministic insights detector nightly at 00:00 Asia/Kolkata.
+            Enabled: true
+
+  MarkUploadedFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-mark-uploaded"
+      CodeUri: backend/functions/mark_uploaded/
+      Description: Idempotently mark receipt UPLOADED and start ProcessReceipt state machine.
+      Environment:
+        Variables:
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          STATE_MACHINE_ARN: !Ref ProcessReceiptStateMachine
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowUpdateReceiptStatus
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ReceiptsTable.Arn
+            - Sid: AllowStartProcessReceiptExecution
+              Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource: !Ref ProcessReceiptStateMachine
+      Events:
+        ReceiptObjectCreated:
+          Type: S3
+          Properties:
+            Bucket: !Ref ReceiptsBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  # ---------------------------------------------------------------------------
+  # Extraction, Fallback, Validation & Categorisation Pipeline Lambdas
+  # ---------------------------------------------------------------------------
+  ExtractTextractFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-extract-textract"
+      CodeUri: backend/functions/extract_textract/
+      Timeout: 30
+      MemorySize: 512
+      Description: Run Textract AnalyzeExpense, save raw JSON to S3, return normalised data with geometry.
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadUploadedReceipts
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+            - Sid: AllowWriteProcessedOutputs
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/processed/*"
+            - Sid: AllowTextractAnalyzeExpense
+              Effect: Allow
+              Action:
+                - textract:AnalyzeExpense
+              # Textract AnalyzeExpense does not support resource-level IAM ARNs.
+              Resource: "*"
+
+  ExtractBedrockVisionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-extract-bedrock-vision"
+      CodeUri: backend/functions/extract_bedrock_vision/
+      Timeout: 45
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Vision fallback (Bedrock Converse default or Gemini) with tool schema, injection defense, and daily cap.
+      Environment:
+        Variables:
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          MAX_FALLBACK_PER_USER_PER_DAY: !Ref MaxFallbackPerUserPerDay
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadUploadedReceipts
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+            - Sid: AllowIncrementUserDailyCapCounter
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeConfiguredBedrockModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports both direct foundation-model IDs and cross-region inference profiles.
+              # Cross-region inference profiles (e.g. us.amazon.* / us.anthropic.*) require
+              # permission on the inference-profile ARN in the caller region AND the routed
+              # destination foundation-model ARNs (where the geographic prefix is omitted).
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+
+  MergeResultsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-merge-results"
+      CodeUri: backend/functions/merge_results/
+      Description: Merge Textract and Bedrock vision extractions with fieldSource and alternatives.
+
+  ValidateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-validate"
+      CodeUri: backend/functions/validate/
+      Description: Run deterministic validation rules and duplicate hash check against Expenses ByDupHash GSI.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowQueryDupHashIndex
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDupHash"
+
+  CategorizeAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-categorize-agent"
+      CodeUri: backend/functions/categorize_agent/
+      Timeout: 45
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Categorise expenses via learned Corrections rules first, then Strands agent (Bedrock or Gemini).
+      Environment:
+        Variables:
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          CATEGORIZER_MODEL_ID: !Ref CategorizerModelId
+          CATEGORIES_TABLE: !Ref CategoriesTable
+          CORRECTIONS_TABLE: !Ref CorrectionsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          MAX_AGENT_CATEGORISATIONS_PER_USER_PER_DAY: !Ref MaxAgentCategorisationsPerUserPerDay
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadSeedUserCategories
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+              Resource: !GetAtt CategoriesTable.Arn
+            - Sid: AllowLookupAndIncrementCorrectionRules
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource: !GetAtt CorrectionsTable.Arn
+            - Sid: AllowLookupVendorHistory
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByVendorKey"
+            - Sid: AllowIncrementAgentDailyCounter
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeCategorizerModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports both direct foundation-model IDs and cross-region inference profiles.
+              # Cross-region inference profiles (e.g. us.amazon.* / us.anthropic.*) require
+              # permission on the inference-profile ARN in the caller region AND the routed
+              # destination foundation-model ARNs (where the geographic prefix is omitted).
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${CategorizerModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${CategorizerModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+
+  SaveExpenseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-save-expense"
+      CodeUri: backend/functions/save_expense/
+      Description: Idempotently persist normalised, validated, and categorised expense record into Expenses table.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowPutExpenseRecord
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt ExpensesTable.Arn
+
+  MarkFailedFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-mark-failed"
+      CodeUri: backend/functions/mark_failed/
+      Description: Record failure code and short message on Receipts table when workflow fails.
+      Environment:
+        Variables:
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowUpdateReceiptFailedStatus
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ReceiptsTable.Arn
+
+  # ---------------------------------------------------------------------------
+  # Step Functions State Machine: ProcessReceipt
+  # ---------------------------------------------------------------------------
+  ProcessReceiptLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/receipt-agent-${Environment}-process-receipt"
+      RetentionInDays: 14
+
+  ProcessReceiptStateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "receipt-agent-${Environment}-process-receipt-sfn"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ProcessReceiptExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowInvokePipelineLambdas
+                Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt ExtractTextractFunction.Arn
+                  - !GetAtt ExtractBedrockVisionFunction.Arn
+                  - !GetAtt MergeResultsFunction.Arn
+                  - !GetAtt ValidateFunction.Arn
+                  - !GetAtt CategorizeAgentFunction.Arn
+                  - !GetAtt SaveExpenseFunction.Arn
+                  - !GetAtt MarkFailedFunction.Arn
+              - Sid: AllowUpdateReceiptsTable
+                Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt ReceiptsTable.Arn
+              - Sid: AllowStepFunctionsCloudWatchLoggingAndXRay
+                Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                # CloudWatch Log Delivery and X-Ray telemetry actions do not support resource-level ARNs.
+                Resource: "*"
+
+  ProcessReceiptStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "receipt-agent-${Environment}-process-receipt"
+      Type: STANDARD
+      DefinitionUri: backend/statemachine/process_receipt.asl.json
+      DefinitionSubstitutions:
+        ReceiptsTableName: !Ref ReceiptsTable
+        ExtractTextractFunctionArn: !GetAtt ExtractTextractFunction.Arn
+        ExtractBedrockVisionFunctionArn: !GetAtt ExtractBedrockVisionFunction.Arn
+        MergeResultsFunctionArn: !GetAtt MergeResultsFunction.Arn
+        ValidateFunctionArn: !GetAtt ValidateFunction.Arn
+        CategorizeAgentFunctionArn: !GetAtt CategorizeAgentFunction.Arn
+        SaveExpenseFunctionArn: !GetAtt SaveExpenseFunction.Arn
+        MarkFailedFunctionArn: !GetAtt MarkFailedFunction.Arn
+      Role: !GetAtt ProcessReceiptStateMachineRole.Arn
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt ProcessReceiptLogGroup.Arn
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the HTTP API
+    Value: !Sub "https://${ReceiptApi}.execute-api.${AWS::Region}.amazonaws.com"
+
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref CognitoUserPool
+
+  UserPoolClientId:
+    Description: Cognito User Pool App Client ID
+    Value: !Ref CognitoUserPoolClient
+
+  BucketName:
+    Description: S3 bucket for receipt uploads
+    Value: !Ref ReceiptsBucket
+
+  StateMachineArn:
+    Description: ProcessReceipt Step Functions state machine ARN
+    Value: !Ref ProcessReceiptStateMachine
+
+  ExpensesTableName:
+    Description: DynamoDB Expenses table name
+    Value: !Ref ExpensesTable
+
+  InsightsTableName:
+    Description: DynamoDB Insights table name
+    Value: !Ref InsightsTable
+
+  Region:
+    Description: AWS deployment region
+    Value: !Ref AWS::Region

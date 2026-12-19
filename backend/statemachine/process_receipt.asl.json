@@ -1,0 +1,481 @@
+{
+  "Comment": "Receipt Agent Step 4: Textract -> optional Bedrock vision fallback -> Merge -> Validate -> Categorize -> SaveExpense -> MarkProcessed.",
+  "StartAt": "MarkProcessing",
+  "States": {
+    "MarkProcessing": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${ReceiptsTableName}",
+        "Key": {
+          "userId": {
+            "S.$": "$.userId"
+          },
+          "receiptId": {
+            "S.$": "$.receiptId"
+          }
+        },
+        "UpdateExpression": "SET #status = :processing, processingStartedAt = :startedAt",
+        "ExpressionAttributeNames": {
+          "#status": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":processing": {
+            "S": "PROCESSING"
+          },
+          ":startedAt": {
+            "S.$": "$$.State.EnteredTime"
+          }
+        }
+      },
+      "ResultPath": "$.markProcessingResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.RequestLimitExceeded",
+            "DynamoDB.InternalServerError",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "ExtractTextract"
+    },
+    "ExtractTextract": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ExtractTextractFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "extraction.$": "$.Payload"
+      },
+      "ResultPath": "$.extractResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Textract.ProvisionedThroughputExceededException",
+            "Textract.ThrottlingException",
+            "Textract.InternalServerError",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 4,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "CheckConfidence"
+    },
+    "CheckConfidence": {
+      "Type": "Choice",
+      "Comment": "Route to Bedrock vision fallback when overallConfidence < CONFIDENCE_THRESHOLD or any core field (vendorName, invoiceDate, total) is null.",
+      "Choices": [
+        {
+          "Or": [
+            {
+              "Variable": "$.extractResult.extraction.overallConfidence",
+              "NumericLessThanPath": "$.extractResult.extraction.confidenceThreshold"
+            },
+            {
+              "Variable": "$.extractResult.extraction.vendorName",
+              "IsNull": true
+            },
+            {
+              "Variable": "$.extractResult.extraction.invoiceDate",
+              "IsNull": true
+            },
+            {
+              "Variable": "$.extractResult.extraction.total",
+              "IsNull": true
+            }
+          ],
+          "Next": "ExtractBedrockVision"
+        }
+      ],
+      "Default": "Validate"
+    },
+    "ExtractBedrockVision": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ExtractBedrockVisionFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "bucket.$": "$.bucket",
+          "key.$": "$.key",
+          "contentType.$": "$.contentType"
+        }
+      },
+      "ResultSelector": {
+        "skipped.$": "$.Payload.skipped",
+        "extraction.$": "$.Payload.extraction",
+        "issues.$": "$.Payload.issues"
+      },
+      "ResultPath": "$.bedrockResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.bedrockError",
+          "Next": "BedrockFallbackError"
+        }
+      ],
+      "Next": "MergeResults"
+    },
+    "BedrockFallbackError": {
+      "Type": "Pass",
+      "Comment": "Gracefully continue with Textract results if Bedrock invocation fails or throttles.",
+      "Result": {
+        "skipped": true,
+        "extraction": null,
+        "issues": [
+          {
+            "code": "LLM_FALLBACK_FAILED",
+            "severity": "WARNING",
+            "field": null,
+            "message": "Vision fallback failed or was throttled; using Textract extraction only."
+          }
+        ]
+      },
+      "ResultPath": "$.bedrockResult",
+      "Next": "MergeResults"
+    },
+    "MergeResults": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${MergeResultsFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "textract.$": "$.extractResult.extraction",
+          "bedrock.$": "$.bedrockResult.extraction",
+          "bedrockIssues.$": "$.bedrockResult.issues"
+        }
+      },
+      "ResultSelector": {
+        "extraction.$": "$.Payload.extraction",
+        "issues.$": "$.Payload.issues"
+      },
+      "ResultPath": "$.mergeResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "Validate"
+    },
+    "Validate": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ValidateFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "extraction.$": "$.Payload.extraction",
+        "issues.$": "$.Payload.issues",
+        "needsReview.$": "$.Payload.needsReview",
+        "dupHash.$": "$.Payload.dupHash"
+      },
+      "ResultPath": "$.validateResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "Categorize"
+    },
+    "Categorize": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CategorizeAgentFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "extraction.$": "$.validateResult.extraction",
+          "issues.$": "$.validateResult.issues",
+          "needsReview.$": "$.validateResult.needsReview"
+        }
+      },
+      "ResultSelector": {
+        "vendorKey.$": "$.Payload.vendorKey",
+        "category.$": "$.Payload.category",
+        "categorySource.$": "$.Payload.categorySource",
+        "categoryConfidence.$": "$.Payload.categoryConfidence",
+        "categoryRationale.$": "$.Payload.categoryRationale",
+        "issues.$": "$.Payload.issues",
+        "needsReview.$": "$.Payload.needsReview"
+      },
+      "ResultPath": "$.categorizeResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.categorizeError",
+          "Next": "CategoriseFallbackError"
+        }
+      ],
+      "Next": "SaveExpense"
+    },
+    "CategoriseFallbackError": {
+      "Type": "Pass",
+      "Comment": "Gracefully save expense without category if Categorize invocation fails.",
+      "Parameters": {
+        "vendorKey": null,
+        "category": null,
+        "categorySource": null,
+        "categoryConfidence": 0,
+        "categoryRationale": null,
+        "issues.$": "$.validateResult.issues",
+        "needsReview": true,
+        "fallbackIssue": {
+          "code": "CATEGORISATION_FAILED",
+          "severity": "WARNING",
+          "field": "category",
+          "message": "Categorisation agent failed; please select a category during review."
+        }
+      },
+      "ResultPath": "$.categorizeResult",
+      "Next": "SaveExpense"
+    },
+    "SaveExpense": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${SaveExpenseFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "bucket.$": "$.bucket",
+          "key.$": "$.key",
+          "contentType.$": "$.contentType",
+          "extraction.$": "$.validateResult.extraction",
+          "issues.$": "$.categorizeResult.issues",
+          "needsReview.$": "$.categorizeResult.needsReview",
+          "dupHash.$": "$.validateResult.dupHash",
+          "categorization.$": "$.categorizeResult"
+        }
+      },
+      "ResultSelector": {
+        "expenseId.$": "$.Payload.expenseId",
+        "created.$": "$.Payload.created",
+        "status.$": "$.Payload.status"
+      },
+      "ResultPath": "$.saveResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "MarkProcessed"
+    },
+    "MarkProcessed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${ReceiptsTableName}",
+        "Key": {
+          "userId": {
+            "S.$": "$.userId"
+          },
+          "receiptId": {
+            "S.$": "$.receiptId"
+          }
+        },
+        "UpdateExpression": "SET #status = :processed, expenseId = :expenseId, overallConfidence = :confidence, processedAt = :processedAt",
+        "ExpressionAttributeNames": {
+          "#status": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":processed": {
+            "S": "PROCESSED"
+          },
+          ":expenseId": {
+            "S.$": "$.saveResult.expenseId"
+          },
+          ":confidence": {
+            "N.$": "States.Format('{}', $.validateResult.extraction.overallConfidence)"
+          },
+          ":processedAt": {
+            "S.$": "$$.State.EnteredTime"
+          }
+        }
+      },
+      "ResultPath": "$.markProcessedResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.RequestLimitExceeded",
+            "DynamoDB.InternalServerError",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "Succeed"
+    },
+    "Succeed": {
+      "Type": "Succeed"
+    },
+    "MarkFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${MarkFailedFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "error.$": "$.error"
+        }
+      },
+      "ResultPath": "$.markFailedResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "Fail"
+    },
+    "Fail": {
+      "Type": "Fail",
+      "Error": "ReceiptProcessingFailed",
+      "Cause": "Receipt extraction workflow failed. See Receipts table errorCode and errorMessage."
+    }
+  }
+}

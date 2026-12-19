@@ -1,0 +1,414 @@
+"""Deterministic anomaly, subscription, duplicate, and spike detectors (zero LLM calls)."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections import defaultdict
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import Any
+
+from analytics import fmt_money, ist_today, normalize_currency, to_decimal
+from config import DEFAULT_NEW_VENDOR_LARGE_THRESHOLD, DEFAULT_SPEND_SPIKE_MIN_AMOUNT
+from vendor_key import normalize_vendor_key
+
+_ALLOWED_EXPENSE_STATUSES = frozenset({"VALIDATED", "CONFIRMED"})
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return slug or "item"
+
+
+def _median_decimal(values: list[Decimal]) -> Decimal:
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal("2")
+
+
+def _month_shift(year: int, month: int, delta_months: int) -> tuple[int, int]:
+    total = (year * 12 + (month - 1)) + delta_months
+    new_year, new_month_zero = divmod(total, 12)
+    return new_year, new_month_zero + 1
+
+
+def _detect_subscriptions(
+    records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Detect recurring payments per (currency, vendorKey):
+    same vendorKey, >= 3 occurrences, amounts within +-5% of median, intervals matching
+    weekly (5-9d), monthly (25-35d), or yearly (355-375d).
+    """
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        if rec["vendorKey"]:
+            grouped[(rec["currency"], rec["vendorKey"])].append(rec)
+
+    insights: list[dict[str, Any]] = []
+    for (cur, vkey), group in grouped.items():
+        if len(group) < 3:
+            continue
+        group.sort(key=lambda r: (r["date"], r["expenseId"]))
+        amounts = [r["total"] for r in group]
+        med_amt = _median_decimal(amounts)
+        if med_amt <= Decimal("0"):
+            continue
+        if any(abs(a - med_amt) > med_amt * Decimal("0.05") for a in amounts):
+            continue
+
+        # Deduplicate same-day occurrences only for interval checks if consecutive dates exist
+        intervals = [
+            (group[i]["date"] - group[i - 1]["date"]).days
+            for i in range(1, len(group))
+        ]
+        if not intervals or any(d <= 0 for d in intervals):
+            continue
+
+        cadence: str | None = None
+        yearly_multiplier = Decimal("12")
+        if all(25 <= d <= 35 for d in intervals):
+            cadence = "monthly"
+            yearly_multiplier = Decimal("12")
+        elif all(5 <= d <= 9 for d in intervals):
+            cadence = "weekly"
+            yearly_multiplier = Decimal("52")
+        elif all(355 <= d <= 375 for d in intervals):
+            cadence = "yearly"
+            yearly_multiplier = Decimal("1")
+
+        if not cadence:
+            continue
+
+        med_interval = int(round(sum(intervals) / len(intervals)))
+        last_rec = group[-1]
+        next_expected = (last_rec["date"] + timedelta(days=med_interval)).isoformat()
+        avg_amt = sum(amounts, Decimal("0")) / Decimal(len(amounts))
+        est_yearly = avg_amt * yearly_multiplier
+        vname = last_rec["vendorName"]
+
+        insight_id = f"SUBSCRIPTION#{cur}#{_slugify(vkey)}"
+        insights.append(
+            {
+                "insightId": insight_id,
+                "type": "SUBSCRIPTION",
+                "severity": "INFO",
+                "data": {
+                    "title": f"Recurring {cadence} charge: {vname}",
+                    "message": (
+                        f"{vname} shows {len(group)} {cadence} charges around "
+                        f"{cur} {fmt_money(avg_amt)} (est. {cur} {fmt_money(est_yearly)}/year). "
+                        f"Next expected around {next_expected}."
+                    ),
+                    "currency": cur,
+                    "vendorKey": vkey,
+                    "vendorName": vname,
+                    "cadence": cadence,
+                    "occurrenceCount": len(group),
+                    "averageAmount": fmt_money(avg_amt),
+                    "estimatedYearlyCost": fmt_money(est_yearly),
+                    "lastDate": last_rec["dateStr"],
+                    "nextExpectedDate": next_expected,
+                    "expenseIds": [r["expenseId"] for r in group],
+                },
+            }
+        )
+    return insights
+
+
+def _detect_spend_spikes(
+    records: list[dict[str, Any]],
+    *,
+    reference_date: date,
+    min_amount: Decimal,
+) -> list[dict[str, Any]]:
+    """
+    Detect category spend spikes: current month-to-date OR last full month is
+    > 1.5x its trailing 3-month average AND >= `min_amount` (with >= 2 prior
+    history expenses in the trailing 3 months so sparse data does not false-fire).
+    """
+    cat_month_totals: dict[tuple[str, str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    cat_month_ids: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    cat_month_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    seen_cur_cats: set[tuple[str, str]] = set()
+
+    for rec in records:
+        cur = rec["currency"]
+        cat = rec["category"] or "Uncategorised"
+        ym = rec["dateStr"][:7]
+        cat_month_totals[(cur, cat, ym)] += rec["total"]
+        cat_month_ids[(cur, cat, ym)].append(rec["expenseId"])
+        cat_month_counts[(cur, cat, ym)] += 1
+        seen_cur_cats.add((cur, cat))
+
+    cur_ym = f"{reference_date.year:04d}-{reference_date.month:02d}"
+    prev_y, prev_m = _month_shift(reference_date.year, reference_date.month, -1)
+    prev_ym = f"{prev_y:04d}-{prev_m:02d}"
+    target_months = [
+        (reference_date.year, reference_date.month, cur_ym, "month-to-date"),
+        (prev_y, prev_m, prev_ym, "last month"),
+    ]
+
+    insights: list[dict[str, Any]] = []
+    for cur, cat in sorted(seen_cur_cats):
+        for y, m, ym, label in target_months:
+            target_total = cat_month_totals.get((cur, cat, ym), Decimal("0"))
+            if target_total < min_amount:
+                continue
+
+            prior_months = []
+            prior_count = 0
+            for delta in (-3, -2, -1):
+                py, pm = _month_shift(y, m, delta)
+                pym = f"{py:04d}-{pm:02d}"
+                prior_months.append(cat_month_totals.get((cur, cat, pym), Decimal("0")))
+                prior_count += cat_month_counts.get((cur, cat, pym), 0)
+
+            trailing_sum = sum(prior_months, Decimal("0"))
+            trailing_avg = trailing_sum / Decimal("3")
+            if prior_count < 2 or trailing_avg <= Decimal("0"):
+                continue
+
+            if target_total > trailing_avg * Decimal("1.5"):
+                ratio = (target_total / trailing_avg).quantize(Decimal("0.01"))
+                insight_id = f"SPEND_SPIKE#{cur}#{ym}#{_slugify(cat)}"
+                insights.append(
+                    {
+                        "insightId": insight_id,
+                        "type": "SPEND_SPIKE",
+                        "severity": "WARNING",
+                        "data": {
+                            "title": f"Spending spike in {cat} ({ym})",
+                            "message": (
+                                f"{cat} spend in {ym} ({label}) reached {cur} {fmt_money(target_total)}, "
+                                f"which is {ratio}x your trailing 3-month average ({cur} {fmt_money(trailing_avg)})."
+                            ),
+                            "currency": cur,
+                            "category": cat,
+                            "month": ym,
+                            "monthTotal": fmt_money(target_total),
+                            "trailingThreeMonthAvg": fmt_money(trailing_avg),
+                            "multiplier": str(ratio),
+                            "expenseIds": cat_month_ids[(cur, cat, ym)],
+                        },
+                    }
+                )
+    return insights
+
+
+def _detect_duplicate_payments(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Detect possible duplicate payments: same normalised vendor, same currency,
+    same exact amount, within <= 3 days from different receipts.
+    """
+    by_vendor_amount: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        if not rec["vendorKey"] or rec["total"] <= Decimal("0"):
+            continue
+        by_vendor_amount[(rec["currency"], rec["vendorKey"], fmt_money(rec["total"]))].append(rec)
+
+    insights: list[dict[str, Any]] = []
+    for (cur, vkey, amt_str), group in by_vendor_amount.items():
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda r: (r["date"], r["expenseId"]))
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                if a["receiptId"] == b["receiptId"]:
+                    continue
+                gap_days = abs((b["date"] - a["date"]).days)
+                if gap_days <= 3:
+                    id_pair = sorted([a["expenseId"], b["expenseId"]])
+                    pair_hash = hashlib.sha256(f"{id_pair[0]}|{id_pair[1]}".encode("utf-8")).hexdigest()[:12]
+                    insight_id = f"POSSIBLE_DUPLICATE_PAYMENT#{cur}#{pair_hash}"
+                    insights.append(
+                        {
+                            "insightId": insight_id,
+                            "type": "POSSIBLE_DUPLICATE_PAYMENT",
+                            "severity": "HIGH",
+                            "data": {
+                                "title": f"Possible duplicate payment: {a['vendorName']}",
+                                "message": (
+                                    f"Two separate receipts from {a['vendorName']} for {cur} {amt_str} "
+                                    f"occurred {gap_days} day(s) apart ({a['dateStr']} and {b['dateStr']})."
+                                ),
+                                "currency": cur,
+                                "vendorKey": vkey,
+                                "vendorName": a["vendorName"],
+                                "amount": amt_str,
+                                "daysApart": gap_days,
+                                "dates": [a["dateStr"], b["dateStr"]],
+                                "expenseIds": id_pair,
+                            },
+                        }
+                    )
+    return insights
+
+
+def _detect_unusual_amounts(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Detect outliers per (currency, vendorKey):
+    only when >= 5 prior expenses exist for that vendor, flag if amount > median + 3*MAD.
+    When MAD == 0, require total > median + max(1.00, 25% of median).
+    """
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        if rec["vendorKey"] and rec["total"] > Decimal("0"):
+            grouped[(rec["currency"], rec["vendorKey"])].append(rec)
+
+    insights: list[dict[str, Any]] = []
+    for (cur, vkey), group in grouped.items():
+        if len(group) < 6:
+            continue
+        group.sort(key=lambda r: (r["date"], r["createdAt"], r["expenseId"]))
+        for idx in range(5, len(group)):
+            prior_amounts = [r["total"] for r in group[:idx]]
+            target = group[idx]
+            med = _median_decimal(prior_amounts)
+            deviations = [abs(x - med) for x in prior_amounts]
+            mad = _median_decimal(deviations)
+            threshold = (
+                med + Decimal("3") * mad
+                if mad > Decimal("0")
+                else med + max(Decimal("1.00"), med * Decimal("0.25"))
+            )
+            if target["total"] > threshold:
+                insights.append(
+                    {
+                        "insightId": f"UNUSUAL_AMOUNT#{target['expenseId']}",
+                        "type": "UNUSUAL_AMOUNT",
+                        "severity": "WARNING",
+                        "data": {
+                            "title": f"Unusually high bill from {target['vendorName']}",
+                            "message": (
+                                f"Bill of {cur} {fmt_money(target['total'])} on {target['dateStr']} "
+                                f"exceeds typical {target['vendorName']} spend "
+                                f"(median {cur} {fmt_money(med)}, MAD {cur} {fmt_money(mad)} across {len(prior_amounts)} prior bills)."
+                            ),
+                            "currency": cur,
+                            "vendorKey": vkey,
+                            "vendorName": target["vendorName"],
+                            "amount": fmt_money(target["total"]),
+                            "median": fmt_money(med),
+                            "mad": fmt_money(mad),
+                            "threshold": fmt_money(threshold),
+                            "priorCount": len(prior_amounts),
+                            "date": target["dateStr"],
+                            "expenseIds": [target["expenseId"]],
+                        },
+                    }
+                )
+    return insights
+
+
+def _detect_new_vendor_large(
+    records: list[dict[str, Any]],
+    *,
+    threshold: Decimal,
+) -> list[dict[str, Any]]:
+    """
+    Detect first-time vendor with an expense >= `threshold` (only a single occurrence
+    for that vendorKey in that currency).
+    """
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        if rec["vendorKey"]:
+            grouped[(rec["currency"], rec["vendorKey"])].append(rec)
+
+    insights: list[dict[str, Any]] = []
+    for (cur, vkey), group in grouped.items():
+        if len(group) != 1:
+            continue
+        rec = group[0]
+        if rec["total"] >= threshold:
+            insights.append(
+                {
+                    "insightId": f"NEW_VENDOR_LARGE#{rec['expenseId']}",
+                    "type": "NEW_VENDOR_LARGE",
+                    "severity": "INFO",
+                    "data": {
+                        "title": f"Large first-time vendor: {rec['vendorName']}",
+                        "message": (
+                            f"First-time expense with {rec['vendorName']} on {rec['dateStr']} "
+                            f"for {cur} {fmt_money(rec['total'])} (threshold {cur} {fmt_money(threshold)})."
+                        ),
+                        "currency": cur,
+                        "vendorKey": vkey,
+                        "vendorName": rec["vendorName"],
+                        "amount": fmt_money(rec["total"]),
+                        "threshold": fmt_money(threshold),
+                        "date": rec["dateStr"],
+                        "expenseIds": [rec["expenseId"]],
+                    },
+                }
+            )
+    return insights
+
+
+def detect_insights(
+    raw_expenses: list[dict[str, Any]],
+    *,
+    reference_date: date | None = None,
+    spend_spike_min_amount: Decimal = DEFAULT_SPEND_SPIKE_MIN_AMOUNT,
+    new_vendor_large_threshold: Decimal = DEFAULT_NEW_VENDOR_LARGE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """
+    Run all deterministic Step 5 insight detectors over VALIDATED and CONFIRMED expenses.
+    """
+    ref_date = reference_date or ist_today()
+    records: list[dict[str, Any]] = []
+    for item in raw_expenses:
+        status = str(item.get("status") or "").upper()
+        if status not in _ALLOWED_EXPENSE_STATUSES:
+            continue
+        inv_date_str = str(item.get("invoiceDate") or "").strip()
+        if not inv_date_str:
+            continue
+        try:
+            inv_date = date.fromisoformat(inv_date_str[:10])
+        except ValueError:
+            continue
+        total_dec = to_decimal(item.get("total"))
+        if total_dec is None or total_dec <= Decimal("0"):
+            continue
+
+        vname = str(item.get("vendorName") or "Unknown").strip() or "Unknown"
+        vkey = str(item.get("vendorKey") or "").strip() or normalize_vendor_key(vname)
+        records.append(
+            {
+                "expenseId": str(item.get("expenseId") or ""),
+                "receiptId": str(item.get("receiptId") or item.get("expenseId") or ""),
+                "vendorName": vname,
+                "vendorKey": vkey,
+                "category": item.get("category"),
+                "currency": normalize_currency(item.get("currency")),
+                "total": total_dec,
+                "date": inv_date,
+                "dateStr": inv_date.isoformat(),
+                "createdAt": str(item.get("createdAt") or ""),
+            }
+        )
+
+    detected: list[dict[str, Any]] = []
+    detected.extend(_detect_subscriptions(records))
+    detected.extend(
+        _detect_spend_spikes(
+            records,
+            reference_date=ref_date,
+            min_amount=spend_spike_min_amount,
+        )
+    )
+    detected.extend(_detect_duplicate_payments(records))
+    detected.extend(_detect_unusual_amounts(records))
+    detected.extend(
+        _detect_new_vendor_large(
+            records,
+            threshold=new_vendor_large_threshold,
+        )
+    )
+    return detected

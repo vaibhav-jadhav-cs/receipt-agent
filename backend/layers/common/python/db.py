@@ -1,0 +1,1151 @@
+"""DynamoDB persistence helpers for Receipts, Expenses, Categories, Corrections, and UsageCounters."""
+
+from __future__ import annotations
+
+import base64
+import json
+import random
+import time
+from decimal import Decimal
+from typing import Any
+
+import boto3
+from boto3.dynamodb.conditions import Attr, Key
+from botocore.exceptions import ClientError
+
+from config import DEFAULT_CATEGORIES, MAX_EDIT_HISTORY_ENTRIES, ReceiptStatus
+from utils import get_logger
+from validation import is_missing_gst_breakup
+
+logger = get_logger(__name__)
+
+_MONEY_FIELD_KEYS = frozenset(
+    {
+        "subtotal",
+        "tax",
+        "total",
+        "taxableValue",
+        "cgst",
+        "sgst",
+        "igst",
+        "cess",
+        "unitPrice",
+        "price",
+        "quantity",
+    }
+)
+
+
+class ConflictError(Exception):
+    """Raised when optimistic locking detects a concurrent modification."""
+
+
+def get_dynamodb_resource() -> Any:
+    """Return a boto3 DynamoDB resource."""
+    return boto3.resource("dynamodb")
+
+
+def sanitize_for_dynamodb(value: Any) -> Any:
+    """Recursively convert any Python float into Decimal so no float is ever sent to DynamoDB."""
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, list):
+        return [sanitize_for_dynamodb(item) for item in value]
+    if isinstance(value, dict):
+        return {k: sanitize_for_dynamodb(v) for k, v in value.items()}
+    return value
+
+
+def serialize_dynamodb_item(value: Any, parent_key: str | None = None) -> Any:
+    """
+    Recursively convert DynamoDB Decimal values for JSON API responses.
+
+    Monetary and quantity fields are serialized as strings so float is never used
+    for money anywhere. Non-monetary numbers (e.g. fileSize, confidence, version)
+    become int or float.
+    """
+    if isinstance(value, Decimal):
+        if parent_key in _MONEY_FIELD_KEYS:
+            return format(value, "f")
+        return int(value) if value % 1 == 0 else float(value)
+    if isinstance(value, list):
+        return [serialize_dynamodb_item(item, parent_key=parent_key) for item in value]
+    if isinstance(value, dict):
+        return {k: serialize_dynamodb_item(v, parent_key=k) for k, v in value.items()}
+    return value
+
+
+def create_receipt_record(table_name: str, item: dict[str, Any]) -> None:
+    """Persist a new receipt record in DynamoDB without overwriting an existing key."""
+    table = get_dynamodb_resource().Table(table_name)
+    table.put_item(
+        Item=sanitize_for_dynamodb(item),
+        ConditionExpression="attribute_not_exists(userId) AND attribute_not_exists(receiptId)",
+    )
+
+
+def mark_receipt_uploaded(
+    table_name: str,
+    user_id: str,
+    receipt_id: str,
+    uploaded_at: str,
+    file_size: int | None = None,
+) -> bool:
+    """Idempotently transition a receipt from UPLOADING to UPLOADED."""
+    table = get_dynamodb_resource().Table(table_name)
+    update_parts = ["#status = :uploaded", "uploadedAt = :uploaded_at"]
+    expr_values: dict[str, Any] = {
+        ":uploading": ReceiptStatus.UPLOADING.value,
+        ":uploaded": ReceiptStatus.UPLOADED.value,
+        ":uploaded_at": uploaded_at,
+    }
+    if file_size is not None:
+        update_parts.append("fileSize = :file_size")
+        expr_values[":file_size"] = file_size
+
+    try:
+        table.update_item(
+            Key={"userId": user_id, "receiptId": receipt_id},
+            UpdateExpression="SET " + ", ".join(update_parts),
+            ConditionExpression=(
+                "attribute_exists(userId) AND attribute_exists(receiptId) AND #status = :uploading"
+            ),
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues=expr_values,
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def mark_receipt_failed(
+    table_name: str,
+    user_id: str,
+    receipt_id: str,
+    error_code: str,
+    error_message: str,
+    failed_at: str,
+) -> None:
+    """Update a receipt record to FAILED with an error code and short readable reason."""
+    table = get_dynamodb_resource().Table(table_name)
+    table.update_item(
+        Key={"userId": user_id, "receiptId": receipt_id},
+        UpdateExpression=(
+            "SET #status = :failed, errorCode = :code, errorMessage = :msg, failedAt = :failed_at"
+        ),
+        ExpressionAttributeNames={"#status": "status"},
+        ExpressionAttributeValues={
+            ":failed": ReceiptStatus.FAILED.value,
+            ":code": error_code,
+            ":msg": error_message,
+            ":failed_at": failed_at,
+        },
+    )
+
+
+def get_receipt_by_id(table_name: str, user_id: str, receipt_id: str) -> dict[str, Any] | None:
+    table = get_dynamodb_resource().Table(table_name)
+    response = table.get_item(Key={"userId": user_id, "receiptId": receipt_id})
+    item = response.get("Item")
+    return serialize_dynamodb_item(item) if item else None
+
+
+def query_user_receipts(table_name: str, user_id: str) -> list[dict[str, Any]]:
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    normalized = [serialize_dynamodb_item(item) for item in items]
+    normalized.sort(key=lambda item: item.get("createdAt", ""), reverse=True)
+    return normalized
+
+
+def put_expense_if_not_exists(table_name: str, item: dict[str, Any]) -> bool:
+    """Idempotently create an Expenses record keyed by (userId, expenseId)."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.put_item(
+            Item=sanitize_for_dynamodb(item),
+            ConditionExpression="attribute_not_exists(userId) AND attribute_not_exists(expenseId)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def get_expense_by_id(
+    table_name: str,
+    user_id: str,
+    expense_id: str,
+    *,
+    raw: bool = False,
+) -> dict[str, Any] | None:
+    table = get_dynamodb_resource().Table(table_name)
+    response = table.get_item(Key={"userId": user_id, "expenseId": expense_id})
+    item = response.get("Item")
+    if not item:
+        return None
+    return item if raw else serialize_dynamodb_item(item)
+
+
+def query_user_expenses(table_name: str, user_id: str) -> list[dict[str, Any]]:
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    normalized = [serialize_dynamodb_item(item) for item in items]
+    normalized.sort(key=lambda item: item.get("createdAt", ""), reverse=True)
+    return normalized
+
+
+def query_user_expenses_paginated(
+    table_name: str,
+    user_id: str,
+    *,
+    status_filter: str | None = None,
+    category_filter: str | None = None,
+    category_source_filter: str | None = None,
+    vendor_filter: str | None = None,
+    missing_tax_breakup: bool = False,
+    limit: int = 50,
+    next_token: str | None = None,
+) -> dict[str, Any]:
+    """
+    Query caller's expenses ordered newest first with optional status, category
+    (including '__UNCATEGORISED__'), categorySource, vendor, and missingTaxBreakup
+    filters plus pagination.
+    """
+    all_items = query_user_expenses(table_name, user_id)
+
+    counts: dict[str, int] = {}
+    for item in all_items:
+        st = item.get("status") or "UNKNOWN"
+        counts[st] = counts.get(st, 0) + 1
+
+    filtered = all_items
+    if status_filter:
+        filtered = [item for item in filtered if item.get("status") == status_filter]
+    if category_filter:
+        if category_filter == "__UNCATEGORISED__":
+            filtered = [item for item in filtered if not item.get("category")]
+        else:
+            filtered = [item for item in filtered if item.get("category") == category_filter]
+    if category_source_filter:
+        filtered = [
+            item for item in filtered if item.get("categorySource") == category_source_filter
+        ]
+    if vendor_filter:
+        needle = vendor_filter.strip().lower()
+        filtered = [
+            item
+            for item in filtered
+            if needle in str(item.get("vendorName") or "").lower()
+            or needle in str(item.get("vendorKey") or "").lower()
+        ]
+    if missing_tax_breakup:
+        filtered = [item for item in filtered if is_missing_gst_breakup(item)]
+
+    offset = 0
+    if next_token:
+        try:
+            decoded = json.loads(base64.urlsafe_b64decode(next_token.encode("ascii")).decode("utf-8"))
+            if isinstance(decoded, dict) and isinstance(decoded.get("offset"), int):
+                offset = max(0, decoded["offset"])
+        except (ValueError, TypeError):
+            offset = 0
+
+    page_items = filtered[offset : offset + limit]
+    new_offset = offset + len(page_items)
+    out_token: str | None = None
+    if new_offset < len(filtered):
+        raw_cursor = json.dumps({"offset": new_offset}).encode("utf-8")
+        out_token = base64.urlsafe_b64encode(raw_cursor).decode("ascii")
+
+    return {
+        "expenses": page_items,
+        "count": len(page_items),
+        "total": len(filtered),
+        "counts": counts,
+        "nextToken": out_token,
+    }
+
+
+def query_dup_hash_matches(table_name: str, user_id: str, dup_hash: str) -> list[str]:
+    """
+    Query Expenses ByDupHash GSI for matching expenseIds belonging to user_id.
+    Falls back to querying the base table by userId if the GSI is still backfilling.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        response = table.query(
+            IndexName="ByDupHash",
+            KeyConditionExpression=Key("userId").eq(user_id) & Key("dupHash").eq(dup_hash),
+        )
+    except ClientError as exc:
+        err = exc.response.get("Error", {})
+        if err.get("Code") == "ValidationException" and "backfilling" in str(err.get("Message", "")).lower():
+            logger.warning(
+                "ByDupHash GSI is backfilling; falling back to primary table query",
+                extra={"userId": user_id},
+            )
+            items: list[dict[str, Any]] = []
+            query_kwargs: dict[str, Any] = {
+                "KeyConditionExpression": Key("userId").eq(user_id),
+                "FilterExpression": Attr("dupHash").eq(dup_hash),
+                "ProjectionExpression": "expenseId",
+            }
+            while True:
+                page = table.query(**query_kwargs)
+                items.extend(page.get("Items", []))
+                last_key = page.get("LastEvaluatedKey")
+                if not last_key:
+                    break
+                query_kwargs["ExclusiveStartKey"] = last_key
+            return [str(item["expenseId"]) for item in items if item.get("expenseId")]
+        raise
+
+    return [
+        str(item["expenseId"])
+        for item in response.get("Items", [])
+        if item.get("expenseId")
+    ]
+
+
+def query_expenses_by_vendor_key(
+    table_name: str,
+    user_id: str,
+    vendor_key: str,
+) -> list[dict[str, Any]]:
+    """
+    Paginated query of all raw expense items for `user_id` with `vendorKey == vendor_key`
+    using the `ByVendorKey` GSI (with primary-table fallback while backfilling).
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "IndexName": "ByVendorKey",
+        "KeyConditionExpression": Key("userId").eq(user_id) & Key("vendorKey").eq(vendor_key),
+    }
+
+    try:
+        while True:
+            response = table.query(**query_kwargs)
+            items.extend(response.get("Items", []))
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+        return items
+    except ClientError as exc:
+        err = exc.response.get("Error", {})
+        if err.get("Code") == "ValidationException" and "backfilling" in str(err.get("Message", "")).lower():
+            logger.warning(
+                "ByVendorKey GSI is backfilling; falling back to primary table query",
+                extra={"userId": user_id},
+            )
+            items = []
+            fallback_kwargs: dict[str, Any] = {
+                "KeyConditionExpression": Key("userId").eq(user_id),
+                "FilterExpression": Attr("vendorKey").eq(vendor_key),
+            }
+            while True:
+                page = table.query(**fallback_kwargs)
+                items.extend(page.get("Items", []))
+                last_key = page.get("LastEvaluatedKey")
+                if not last_key:
+                    break
+                fallback_kwargs["ExclusiveStartKey"] = last_key
+            return items
+        raise
+
+
+def batch_recategorize_expenses(
+    table_name: str,
+    raw_items: list[dict[str, Any]],
+    category: str,
+    updated_at: str,
+) -> int:
+    """
+    Batch-write category updates for eligible expenses (caller filters out categorySource=USER)
+    in chunks of 25 with exponential backoff retries on UnprocessedItems.
+    """
+    if not raw_items:
+        return 0
+
+    resource = get_dynamodb_resource()
+    prepared_requests: list[dict[str, Any]] = []
+
+    for raw in raw_items:
+        updated = dict(raw)
+        old_cat = updated.get("category")
+        updated["category"] = category
+        updated["categorySource"] = "USER"
+        updated["categoryConfidence"] = Decimal("1.0")
+        updated["categoryRationale"] = "Applied via bulk vendor recategorisation"
+        updated["updatedAt"] = updated_at
+        updated["version"] = int(updated.get("version") or 1) + 1
+
+        history = list(updated.get("editHistory") or [])
+        history.append(
+            {
+                "field": "category",
+                "old": old_cat,
+                "new": category,
+                "timestamp": updated_at,
+            }
+        )
+        updated["editHistory"] = history[-MAX_EDIT_HISTORY_ENTRIES:]
+        sanitized = sanitize_for_dynamodb(updated)
+        prepared_requests.append({"PutRequest": {"Item": sanitized}})
+
+    updated_count = 0
+    for start in range(0, len(prepared_requests), 25):
+        chunk = prepared_requests[start : start + 25]
+        pending: dict[str, list[dict[str, Any]]] = {table_name: chunk}
+        for attempt in range(5):
+            response = resource.batch_write_item(RequestItems=pending)
+            unprocessed = response.get("UnprocessedItems") or {}
+            if not unprocessed.get(table_name):
+                break
+            pending = unprocessed
+            if attempt < 4:
+                time.sleep(random.uniform(0.05, 0.2 * (2**attempt)))
+        else:
+            remaining = len(pending.get(table_name, []))
+            updated_count += len(chunk) - remaining
+            raise RuntimeError(f"Failed to batch write {remaining} unprocessed expense items.")
+        updated_count += len(chunk)
+
+    return updated_count
+
+
+def _increment_counter(
+    table_name: str,
+    user_id: str,
+    counter_key: str,
+    count_attr: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.update_item(
+            Key={"userId": user_id, "counterKey": counter_key},
+            UpdateExpression=f"ADD {count_attr} :inc SET expiresAt = if_not_exists(expiresAt, :ttl)",
+            ConditionExpression=f"attribute_not_exists({count_attr}) OR {count_attr} < :limit",
+            ExpressionAttributeValues={
+                ":inc": 1,
+                ":limit": max_per_day,
+                ":ttl": ttl_epoch,
+            },
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def increment_daily_fallback_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily Bedrock vision fallback counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"BEDROCK_FALLBACK#{utc_date_str}",
+        "fallbackCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def increment_daily_agent_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily Strands categorisation agent counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"AGENT_CATEGORIZE#{utc_date_str}",
+        "agentCategorizeCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+_GSI_KEY_ATTRS = frozenset({"invoiceDate", "vendorKey", "dupHash"})
+
+
+def update_expense_optimistic(
+    table_name: str,
+    user_id: str,
+    expense_id: str,
+    expected_version: int,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
+    """Update an Expense item using optimistic locking on `version`."""
+    table = get_dynamodb_resource().Table(table_name)
+
+    set_clauses: list[str] = []
+    remove_clauses: list[str] = []
+    expr_names: dict[str, str] = {"#version": "version"}
+    expr_values: dict[str, Any] = {
+        ":expected_version": expected_version,
+        ":new_version": expected_version + 1,
+    }
+    set_clauses.append("#version = :new_version")
+
+    for idx, (attr, value) in enumerate(updates.items()):
+        name_placeholder = f"#f{idx}"
+        expr_names[name_placeholder] = attr
+        if attr in _GSI_KEY_ATTRS and (value is None or value == ""):
+            # DynamoDB GSI keys cannot be NULL or empty string; REMOVE instead of SET.
+            remove_clauses.append(name_placeholder)
+            continue
+        val_placeholder = f":v{idx}"
+        expr_values[val_placeholder] = sanitize_for_dynamodb(value)
+        set_clauses.append(f"{name_placeholder} = {val_placeholder}")
+
+    update_expr = "SET " + ", ".join(set_clauses)
+    if remove_clauses:
+        update_expr += " REMOVE " + ", ".join(remove_clauses)
+
+    try:
+        response = table.update_item(
+            Key={"userId": user_id, "expenseId": expense_id},
+            UpdateExpression=update_expr,
+            ConditionExpression=(
+                "attribute_exists(userId) AND attribute_exists(expenseId) AND #version = :expected_version"
+            ),
+            ExpressionAttributeNames=expr_names,
+            ExpressionAttributeValues=expr_values,
+            ReturnValues="ALL_NEW",
+        )
+        return serialize_dynamodb_item(response["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise ConflictError("Expense was modified concurrently. Please reload and retry.") from exc
+        raise
+
+
+def confirm_expense_optimistic(
+    table_name: str,
+    user_id: str,
+    expense_id: str,
+    expected_version: int,
+    confirmed_at: str,
+) -> dict[str, Any]:
+    """Mark an expense CONFIRMED using optimistic locking on `version`."""
+    return update_expense_optimistic(
+        table_name=table_name,
+        user_id=user_id,
+        expense_id=expense_id,
+        expected_version=expected_version,
+        updates={
+            "status": "CONFIRMED",
+            "needsReview": False,
+            "confirmedAt": confirmed_at,
+            "updatedAt": confirmed_at,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Categories CRUD + Lazy Seeding
+# ---------------------------------------------------------------------------
+def query_user_categories(table_name: str, user_id: str) -> list[dict[str, Any]]:
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    normalized = [serialize_dynamodb_item(item) for item in items]
+    normalized.sort(key=lambda c: (not bool(c.get("isDefault")), str(c.get("categoryName", "")).lower()))
+    return normalized
+
+
+def ensure_user_categories(table_name: str, user_id: str, created_at: str) -> list[dict[str, Any]]:
+    """Lazily seed the 15 default categories the first time a user's categories are requested."""
+    existing = query_user_categories(table_name, user_id)
+    if existing:
+        return existing
+
+    table = get_dynamodb_resource().Table(table_name)
+    for cat_name in DEFAULT_CATEGORIES:
+        try:
+            table.put_item(
+                Item={
+                    "userId": user_id,
+                    "categoryName": cat_name,
+                    "isDefault": True,
+                    "createdAt": created_at,
+                },
+                ConditionExpression="attribute_not_exists(userId) AND attribute_not_exists(categoryName)",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+
+    return query_user_categories(table_name, user_id)
+
+
+def create_user_category(
+    table_name: str,
+    user_id: str,
+    category_name: str,
+    created_at: str,
+) -> dict[str, Any]:
+    """Create a custom category for `user_id`. Raises ConflictError if it already exists."""
+    table = get_dynamodb_resource().Table(table_name)
+    item = {
+        "userId": user_id,
+        "categoryName": category_name,
+        "isDefault": False,
+        "createdAt": created_at,
+    }
+    try:
+        table.put_item(
+            Item=item,
+            ConditionExpression="attribute_not_exists(userId) AND attribute_not_exists(categoryName)",
+        )
+        return item
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise ConflictError(f"Category '{category_name}' already exists.") from exc
+        raise
+
+
+def delete_user_category(table_name: str, user_id: str, category_name: str) -> bool:
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.delete_item(
+            Key={"userId": user_id, "categoryName": category_name},
+            ConditionExpression="attribute_exists(userId) AND attribute_exists(categoryName)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def query_expenses_using_category(
+    expenses_table: str,
+    user_id: str,
+    category_name: str,
+) -> list[dict[str, Any]]:
+    """Paginated query returning raw expense items assigned `category == category_name`."""
+    table = get_dynamodb_resource().Table(expenses_table)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+        "FilterExpression": Attr("category").eq(category_name),
+    }
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return items
+
+
+def reassign_category_on_expenses(
+    expenses_table: str,
+    user_id: str,
+    expense_ids: list[str],
+    new_category: str,
+    updated_at: str,
+) -> int:
+    table = get_dynamodb_resource().Table(expenses_table)
+    updated = 0
+    for expense_id in expense_ids:
+        table.update_item(
+            Key={"userId": user_id, "expenseId": expense_id},
+            UpdateExpression="SET category = :cat, updatedAt = :now",
+            ExpressionAttributeValues={":cat": new_category, ":now": updated_at},
+        )
+        updated += 1
+    return updated
+
+
+# ---------------------------------------------------------------------------
+# Learned Vendor Rules (CorrectionsTable keyed by userId, vendorKey)
+# ---------------------------------------------------------------------------
+def query_user_rules(table_name: str, user_id: str) -> list[dict[str, Any]]:
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    normalized = [serialize_dynamodb_item(item) for item in items]
+    normalized.sort(key=lambda r: (-(r.get("count") or 0), str(r.get("vendorKey", ""))))
+    return normalized
+
+
+def upsert_correction_rule(
+    table_name: str,
+    user_id: str,
+    vendor_key: str,
+    category: str,
+    now: str,
+    *,
+    vendor_name: str | None = None,
+) -> dict[str, Any]:
+    """Create or update a learned vendor rule, incrementing its correction count."""
+    table = get_dynamodb_resource().Table(table_name)
+    update_expr = "SET category = :cat, updatedAt = :now, lastUsedAt = :now ADD #count :inc"
+    expr_values: dict[str, Any] = {
+        ":cat": category,
+        ":now": now,
+        ":inc": 1,
+    }
+    if vendor_name:
+        update_expr = (
+            "SET category = :cat, updatedAt = :now, lastUsedAt = :now, vendorName = :vname "
+            "ADD #count :inc"
+        )
+        expr_values[":vname"] = vendor_name
+
+    response = table.update_item(
+        Key={"userId": user_id, "vendorKey": vendor_key},
+        UpdateExpression=update_expr,
+        ExpressionAttributeNames={"#count": "count"},
+        ExpressionAttributeValues=expr_values,
+        ReturnValues="ALL_NEW",
+    )
+    return serialize_dynamodb_item(response["Attributes"])
+
+
+def increment_rule_usage(
+    table_name: str,
+    user_id: str,
+    vendor_key: str,
+    now: str,
+) -> None:
+    """Increment usage counter and lastUsedAt when a RULE matches during Categorize."""
+    table = get_dynamodb_resource().Table(table_name)
+    table.update_item(
+        Key={"userId": user_id, "vendorKey": vendor_key},
+        UpdateExpression="SET lastUsedAt = :now ADD #count :inc",
+        ExpressionAttributeNames={"#count": "count"},
+        ExpressionAttributeValues={":now": now, ":inc": 1},
+    )
+
+
+def delete_user_rule(table_name: str, user_id: str, vendor_key: str) -> bool:
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.delete_item(
+            Key={"userId": user_id, "vendorKey": vendor_key},
+            ConditionExpression="attribute_exists(userId) AND attribute_exists(vendorKey)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Step 5: ByDate Analytics Queries, ChatSessions & Insights
+# ---------------------------------------------------------------------------
+def query_expenses_by_date_range(
+    table_name: str,
+    user_id: str,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    *,
+    max_rows: int | None = None,
+    raw: bool = True,
+) -> list[dict[str, Any]]:
+    """
+    Paginated query over Expenses `ByDate` GSI for `user_id`, optionally bounded
+    by inclusive `from_date` / `to_date` (yyyy-mm-dd). Falls back to base table
+    query if `ByDate` is still backfilling.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    key_cond = Key("userId").eq(user_id)
+    if from_date and to_date:
+        key_cond = key_cond & Key("invoiceDate").between(from_date, to_date)
+    elif from_date:
+        key_cond = key_cond & Key("invoiceDate").gte(from_date)
+    elif to_date:
+        key_cond = key_cond & Key("invoiceDate").lte(to_date)
+
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "IndexName": "ByDate",
+        "KeyConditionExpression": key_cond,
+    }
+
+    try:
+        while True:
+            if max_rows is not None:
+                remaining = max_rows - len(items)
+                if remaining <= 0:
+                    break
+                query_kwargs["Limit"] = remaining
+            response = table.query(**query_kwargs)
+            items.extend(response.get("Items", []))
+            if max_rows is not None and len(items) >= max_rows:
+                items = items[:max_rows]
+                break
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+    except ClientError as exc:
+        err = exc.response.get("Error", {})
+        if err.get("Code") == "ValidationException" and "backfilling" in str(err.get("Message", "")).lower():
+            logger.warning(
+                "ByDate GSI is backfilling; falling back to primary table query",
+                extra={"userId": user_id},
+            )
+            items = []
+            fb_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("userId").eq(user_id)}
+            while True:
+                page = table.query(**fb_kwargs)
+                for row in page.get("Items", []):
+                    inv_date = row.get("invoiceDate")
+                    if not isinstance(inv_date, str) or not inv_date:
+                        continue
+                    if from_date and inv_date < from_date:
+                        continue
+                    if to_date and inv_date > to_date:
+                        continue
+                    items.append(row)
+                    if max_rows is not None and len(items) >= max_rows:
+                        break
+                if max_rows is not None and len(items) >= max_rows:
+                    items = items[:max_rows]
+                    break
+                last_key = page.get("LastEvaluatedKey")
+                if not last_key:
+                    break
+                fb_kwargs["ExclusiveStartKey"] = last_key
+        else:
+            raise
+
+    return items if raw else [serialize_dynamodb_item(item) for item in items]
+
+
+def batch_get_expenses(
+    table_name: str,
+    user_id: str,
+    expense_ids: list[str],
+    *,
+    raw: bool = True,
+) -> list[dict[str, Any]]:
+    """
+    Fetch full Expense records for `expense_ids` belonging strictly to `user_id`
+    via DynamoDB BatchGetItem (100 keys/request, retrying UnprocessedKeys).
+    """
+    if not expense_ids:
+        return []
+
+    resource = get_dynamodb_resource()
+    results_by_id: dict[str, dict[str, Any]] = {}
+    unique_ids = list(dict.fromkeys(eid for eid in expense_ids if eid))
+
+    for start in range(0, len(unique_ids), 100):
+        chunk = unique_ids[start : start + 100]
+        request_items: dict[str, Any] = {
+            table_name: {
+                "Keys": [{"userId": user_id, "expenseId": eid} for eid in chunk],
+            }
+        }
+        for attempt in range(5):
+            response = resource.batch_get_item(RequestItems=request_items)
+            for item in (response.get("Responses") or {}).get(table_name, []):
+                eid = item.get("expenseId")
+                if eid:
+                    results_by_id[eid] = item if raw else serialize_dynamodb_item(item)
+            unprocessed = response.get("UnprocessedKeys") or {}
+            if not unprocessed.get(table_name):
+                break
+            request_items = unprocessed
+            if attempt < 4:
+                time.sleep(random.uniform(0.05, 0.2 * (2**attempt)))
+        else:
+            raise RuntimeError("Failed to read all UnprocessedKeys during batch_get_expenses.")
+
+    return [results_by_id[eid] for eid in unique_ids if eid in results_by_id]
+
+
+def count_user_expense_backlog(table_name: str, user_id: str) -> dict[str, int]:
+    """
+    Count total NEEDS_REVIEW expenses (including items without invoiceDate) across
+    all pages of `user_id`'s Expenses table.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    needs_review_count = 0
+    uncategorised_count = 0
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+        "ProjectionExpression": "expenseId, #st, category",
+        "ExpressionAttributeNames": {"#st": "status"},
+    }
+    while True:
+        response = table.query(**query_kwargs)
+        for item in response.get("Items", []):
+            if item.get("status") == "NEEDS_REVIEW":
+                needs_review_count += 1
+            if not item.get("category"):
+                uncategorised_count += 1
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return {
+        "needsReviewCount": needs_review_count,
+        "uncategorisedCount": uncategorised_count,
+    }
+
+
+def scan_distinct_expense_users(table_name: str) -> list[str]:
+    """Scan Expenses projecting `userId` only to discover active users for nightly insights."""
+    table = get_dynamodb_resource().Table(table_name)
+    users: set[str] = set()
+    scan_kwargs: dict[str, Any] = {"ProjectionExpression": "userId"}
+    while True:
+        response = table.scan(**scan_kwargs)
+        for item in response.get("Items", []):
+            uid = item.get("userId")
+            if isinstance(uid, str) and uid:
+                users.add(uid)
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        scan_kwargs["ExclusiveStartKey"] = last_key
+    return sorted(users)
+
+
+def increment_daily_chat_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily chat message counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"CHAT_MSG#{utc_date_str}",
+        "chatMessageCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def increment_insights_refresh_counter(
+    table_name: str,
+    user_id: str,
+    hour_bucket: str,
+    max_per_hour: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically rate-limit manual POST /insights/refresh calls per user per hour."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"INSIGHTS_REFRESH#{hour_bucket}",
+        "refreshCount",
+        max_per_hour,
+        ttl_epoch,
+    )
+
+
+def get_chat_session(table_name: str, user_id: str, session_id: str) -> dict[str, Any] | None:
+    table = get_dynamodb_resource().Table(table_name)
+    response = table.get_item(Key={"userId": user_id, "sessionId": session_id})
+    item = response.get("Item")
+    return serialize_dynamodb_item(item) if item else None
+
+
+def save_chat_session(
+    table_name: str,
+    user_id: str,
+    session_id: str,
+    messages: list[dict[str, Any]],
+    *,
+    ttl_epoch: int,
+    updated_at: str,
+    max_messages: int = 10,
+) -> dict[str, Any]:
+    """Persist chat session trimmed safely to the last `max_messages` messages with 24h TTL."""
+    trimmed = messages[-max_messages:]
+    if len(trimmed) % 2 == 1 and trimmed[0].get("role") == "assistant" and len(trimmed) > 1:
+        trimmed = trimmed[1:]
+
+    item = {
+        "userId": user_id,
+        "sessionId": session_id,
+        "messages": sanitize_for_dynamodb(trimmed),
+        "updatedAt": updated_at,
+        "ttl": int(ttl_epoch),
+    }
+    table = get_dynamodb_resource().Table(table_name)
+    table.put_item(Item=item)
+    return serialize_dynamodb_item(item)
+
+
+def delete_chat_session(table_name: str, user_id: str, session_id: str) -> bool:
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.delete_item(
+            Key={"userId": user_id, "sessionId": session_id},
+            ConditionExpression="attribute_exists(userId) AND attribute_exists(sessionId)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def query_user_insights(
+    table_name: str,
+    user_id: str,
+    *,
+    include_dismissed: bool = False,
+) -> list[dict[str, Any]]:
+    """Query caller's insights sorted newest/highest-severity first."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    serialized = [serialize_dynamodb_item(item) for item in items]
+    if not include_dismissed:
+        serialized = [item for item in serialized if not bool(item.get("dismissed", False))]
+
+    severity_rank = {"HIGH": 0, "WARNING": 1, "MEDIUM": 2, "INFO": 3}
+    serialized.sort(
+        key=lambda i: (
+            severity_rank.get(str(i.get("severity") or "INFO").upper(), 4),
+            str(i.get("createdAt") or ""),
+        ),
+        reverse=False,
+    )
+    return serialized
+
+
+def upsert_insight_preserving_dismissed(
+    table_name: str,
+    user_id: str,
+    insight_id: str,
+    *,
+    insight_type: str,
+    severity: str,
+    data: dict[str, Any],
+    created_at: str,
+) -> dict[str, Any]:
+    """
+    Idempotently write/refresh an insight while keeping `dismissed=True` untouched
+    if the user has already dismissed this insightId.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    response = table.update_item(
+        Key={"userId": user_id, "insightId": insight_id},
+        UpdateExpression=(
+            "SET #type = :type, severity = :sev, #data = :data, updatedAt = :now, "
+            "createdAt = if_not_exists(createdAt, :now), "
+            "dismissed = if_not_exists(dismissed, :false)"
+        ),
+        ExpressionAttributeNames={
+            "#type": "type",
+            "#data": "data",
+        },
+        ExpressionAttributeValues={
+            ":type": insight_type,
+            ":sev": severity,
+            ":data": sanitize_for_dynamodb(data),
+            ":now": created_at,
+            ":false": False,
+        },
+        ReturnValues="ALL_NEW",
+    )
+    return serialize_dynamodb_item(response["Attributes"])
+
+
+def dismiss_user_insight(
+    table_name: str,
+    user_id: str,
+    insight_id: str,
+    dismissed_at: str,
+) -> dict[str, Any] | None:
+    """Mark an existing insight belonging to `user_id` as dismissed. Returns None if not found."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        response = table.update_item(
+            Key={"userId": user_id, "insightId": insight_id},
+            UpdateExpression="SET dismissed = :true, dismissedAt = :now",
+            ConditionExpression="attribute_exists(userId) AND attribute_exists(insightId)",
+            ExpressionAttributeValues={":true": True, ":now": dismissed_at},
+            ReturnValues="ALL_NEW",
+        )
+        return serialize_dynamodb_item(response["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise

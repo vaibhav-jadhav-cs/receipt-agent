@@ -1,0 +1,21 @@
+{
+  "DocumentMetadata": {
+    "Pages": 1
+  },
+  "ExpenseDocuments": [
+    {
+      "ExpenseIndex": 1,
+      "SummaryFields": [
+        {
+          "Type": { "Text": "VENDOR_NAME", "Confidence": 92.0 },
+          "ValueDetection": { "Text": "Corner Tea Stall", "Confidence": 89.5 }
+        },
+        {
+          "Type": { "Text": "TOTAL", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "Rs. 85.00", "Confidence": 93.0 }
+        }
+      ],
+      "LineItemGroups": []
+    }
+  ]
+}

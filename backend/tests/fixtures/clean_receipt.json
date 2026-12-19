@@ -1,0 +1,99 @@
+{
+  "DocumentMetadata": {
+    "Pages": 1
+  },
+  "ExpenseDocuments": [
+    {
+      "ExpenseIndex": 1,
+      "SummaryFields": [
+        {
+          "Type": { "Text": "VENDOR_NAME", "Confidence": 98.4 },
+          "ValueDetection": { "Text": "Sunrise Office Supplies", "Confidence": 97.5 }
+        },
+        {
+          "Type": { "Text": "VENDOR_ADDRESS", "Confidence": 93.0 },
+          "ValueDetection": { "Text": "42 MG Road, Bengaluru 560001", "Confidence": 91.2 }
+        },
+        {
+          "Type": { "Text": "INVOICE_RECEIPT_ID", "Confidence": 96.0 },
+          "ValueDetection": { "Text": "INV-2026-0412", "Confidence": 95.8 }
+        },
+        {
+          "Type": { "Text": "INVOICE_RECEIPT_DATE", "Confidence": 97.0 },
+          "ValueDetection": { "Text": "18/12/2026", "Confidence": 94.0 }
+        },
+        {
+          "Type": { "Text": "TAX_PAYER_ID", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "GSTIN: 29ABCDE1234F1Z5", "Confidence": 96.1 }
+        },
+        {
+          "Type": { "Text": "SUBTOTAL", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "1000.00", "Confidence": 94.5 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TAX", "Confidence": 94.0 },
+          "ValueDetection": { "Text": "180.00", "Confidence": 92.8 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "AMOUNT_PAID", "Confidence": 99.0 },
+          "ValueDetection": { "Text": "1200.00", "Confidence": 99.1 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TOTAL", "Confidence": 98.5 },
+          "ValueDetection": { "Text": "1180.00", "Confidence": 96.2 },
+          "Currency": { "Code": "INR" }
+        }
+      ],
+      "LineItemGroups": [
+        {
+          "LineItemGroupIndex": 1,
+          "LineItems": [
+            {
+              "LineItemExpenseFields": [
+                {
+                  "Type": { "Text": "ITEM", "Confidence": 96.0 },
+                  "ValueDetection": { "Text": "A4 Printer Paper Ream", "Confidence": 95.0 }
+                },
+                {
+                  "Type": { "Text": "QUANTITY", "Confidence": 95.0 },
+                  "ValueDetection": { "Text": "2", "Confidence": 96.0 }
+                },
+                {
+                  "Type": { "Text": "UNIT_PRICE", "Confidence": 94.0 },
+                  "ValueDetection": { "Text": "350.00", "Confidence": 93.5 }
+                },
+                {
+                  "Type": { "Text": "PRICE", "Confidence": 96.5 },
+                  "ValueDetection": { "Text": "700.00", "Confidence": 96.0 }
+                }
+              ]
+            },
+            {
+              "LineItemExpenseFields": [
+                {
+                  "Type": { "Text": "ITEM", "Confidence": 94.0 },
+                  "ValueDetection": { "Text": "Gel Pens Pack", "Confidence": 92.5 }
+                },
+                {
+                  "Type": { "Text": "QUANTITY", "Confidence": 93.0 },
+                  "ValueDetection": { "Text": "1", "Confidence": 94.0 }
+                },
+                {
+                  "Type": { "Text": "UNIT_PRICE", "Confidence": 92.0 },
+                  "ValueDetection": { "Text": "300.00", "Confidence": 91.5 }
+                },
+                {
+                  "Type": { "Text": "PRICE", "Confidence": 95.0 },
+                  "ValueDetection": { "Text": "300.00", "Confidence": 94.5 }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

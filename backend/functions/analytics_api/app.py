@@ -1,0 +1,161 @@
+"""Lambda handler for GET /analytics/summary and GET /analytics/gst."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from analytics import (
+    compute_analytics_summary,
+    compute_gst_summary,
+    current_financial_year_start,
+    financial_year_range,
+    month_range,
+    parse_iso_date,
+    previous_period_range,
+    resolve_relative_period,
+)
+from config import get_expenses_table_name
+from db import count_user_expense_backlog, query_expenses_by_date_range
+from utils import (
+    error_response,
+    extract_request_id,
+    extract_user_id,
+    get_logger,
+    json_response,
+)
+
+logger = get_logger(__name__)
+
+
+def _parse_bool_param(raw: Any) -> bool:
+    if raw is None or str(raw).strip() == "":
+        return False
+    val = str(raw).strip().lower()
+    if val in ("true", "1", "yes"):
+        return True
+    if val in ("false", "0", "no"):
+        return False
+    raise ValueError("includeUnreviewed must be 'true' or 'false'.")
+
+
+def _handle_summary(user_id: str, params: dict[str, Any], request_id: str | None) -> dict[str, Any]:
+    raw_from = (params.get("from") or "").strip() or None
+    raw_to = (params.get("to") or "").strip() or None
+
+    try:
+        include_unreviewed = _parse_bool_param(params.get("includeUnreviewed"))
+        if raw_from and raw_to:
+            d_from = parse_iso_date(raw_from)
+            d_to = parse_iso_date(raw_to)
+            if d_to < d_from:
+                raise ValueError("'to' must be on or after 'from'.")
+            from_date, to_date = d_from.isoformat(), d_to.isoformat()
+        elif not raw_from and not raw_to:
+            default_period = resolve_relative_period("this month")
+            from_date, to_date = default_period["from"], default_period["to"]
+        else:
+            raise ValueError("Both 'from' and 'to' query parameters are required together.")
+        prev_from, prev_to = previous_period_range(from_date, to_date)
+    except ValueError as exc:
+        return error_response(400, "INVALID_PARAMETERS", str(exc))
+
+    expenses_table = get_expenses_table_name()
+    items = query_expenses_by_date_range(expenses_table, user_id, from_date, to_date, raw=True)
+    prev_items = query_expenses_by_date_range(expenses_table, user_id, prev_from, prev_to, raw=True)
+    backlog = count_user_expense_backlog(expenses_table, user_id)
+
+    summary = compute_analytics_summary(
+        items,
+        prev_items,
+        from_date=from_date,
+        to_date=to_date,
+        prev_from=prev_from,
+        prev_to=prev_to,
+        include_unreviewed=include_unreviewed,
+        global_backlog_count=backlog["needsReviewCount"],
+    )
+
+    logger.info(
+        "Computed analytics summary",
+        extra={
+            "requestId": request_id,
+            "userId": user_id,
+            "from": from_date,
+            "to": to_date,
+            "expenseCount": summary["expenseCount"],
+            "excludedNeedsReviewCount": summary["excludedNeedsReviewCount"],
+        },
+    )
+    return json_response(200, summary)
+
+
+def _handle_gst(user_id: str, params: dict[str, Any], request_id: str | None) -> dict[str, Any]:
+    raw_month = (params.get("month") or "").strip() or None
+    raw_fy = (params.get("fy") or "").strip() or None
+
+    try:
+        include_unreviewed = _parse_bool_param(params.get("includeUnreviewed"))
+        if raw_month and raw_fy:
+            raise ValueError("Provide either 'month' or 'fy', not both.")
+        if raw_month:
+            from_date, to_date = month_range(raw_month)
+            period_label = raw_month
+        elif raw_fy:
+            if not raw_fy.isdigit() or len(raw_fy) != 4:
+                raise ValueError("fy must be a 4-digit start year (e.g. 2026 for FY 2026-27).")
+            fy_year = int(raw_fy)
+            from_date, to_date = financial_year_range(fy_year)
+            period_label = f"FY {fy_year}-{str(fy_year + 1)[-2:]}"
+        else:
+            fy_year = current_financial_year_start()
+            from_date, to_date = financial_year_range(fy_year)
+            period_label = f"FY {fy_year}-{str(fy_year + 1)[-2:]}"
+    except ValueError as exc:
+        return error_response(400, "INVALID_PARAMETERS", str(exc))
+
+    items = query_expenses_by_date_range(
+        get_expenses_table_name(), user_id, from_date, to_date, raw=True
+    )
+    report = compute_gst_summary(
+        items,
+        period_label=period_label,
+        from_date=from_date,
+        to_date=to_date,
+        include_unreviewed=include_unreviewed,
+    )
+
+    logger.info(
+        "Computed GST analytics",
+        extra={
+            "requestId": request_id,
+            "userId": user_id,
+            "from": from_date,
+            "to": to_date,
+            "vendorCount": len(report["byVendor"]),
+            "missingGstinCount": len(report["missingGstinExpenses"]),
+        },
+    )
+    return json_response(200, report)
+
+
+def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
+    """Route GET /analytics/summary and GET /analytics/gst."""
+    request_id = extract_request_id(event)
+    user_id = extract_user_id(event)
+    if not user_id:
+        logger.warning("Missing JWT sub claim", extra={"requestId": request_id})
+        return error_response(401, "UNAUTHORIZED", "Missing authenticated user claim.")
+
+    method = (
+        event.get("requestContext", {}).get("http", {}).get("method", "")
+        or event.get("httpMethod", "")
+    ).upper()
+    raw_path = event.get("rawPath") or event.get("path") or ""
+    params = event.get("queryStringParameters") or {}
+
+    if method == "GET" and raw_path.endswith("/analytics/summary"):
+        return _handle_summary(user_id, params, request_id)
+    if method == "GET" and raw_path.endswith("/analytics/gst"):
+        return _handle_gst(user_id, params, request_id)
+
+    return error_response(405, "METHOD_NOT_ALLOWED", "Unsupported method or route.")

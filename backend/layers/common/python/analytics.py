@@ -1,0 +1,739 @@
+"""Deterministic analytics, Indian FY/IST date math, GST summary, and aggregation helpers.
+
+All monetary calculations strictly use Decimal and never sum across distinct currencies.
+"""
+
+from __future__ import annotations
+
+import calendar
+import re
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from config import DEFAULT_CURRENCY, GST_DISCLAIMER, INCLUDED_ANALYTICS_STATUSES, IST_TIMEZONE_NAME
+
+try:
+    IST_TZ = ZoneInfo(IST_TIMEZONE_NAME)
+except ZoneInfoNotFoundError:  # Windows environments without tzdata
+    IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+_FY_YEAR_RE = re.compile(r"^(?:fy\s*)?(\d{4})(?:\s*[-/]\s*\d{2,4})?$", re.IGNORECASE)
+_LAST_DAYS_RE = re.compile(r"\blast\s+(\d+)\s+days?\b", re.IGNORECASE)
+_QUANT_2DP = Decimal("0.01")
+
+
+def ist_now(now: datetime | None = None) -> datetime:
+    """Return the current or supplied datetime converted to Asia/Kolkata."""
+    base = now or datetime.now(timezone.utc)
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=timezone.utc)
+    return base.astimezone(IST_TZ)
+
+
+def ist_today(now: datetime | None = None) -> date:
+    """Return today's calendar date in Asia/Kolkata."""
+    return ist_now(now).date()
+
+
+def to_decimal(val: Any) -> Decimal | None:
+    """Safely convert strings, ints, or Decimals to finite Decimal (never float math)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else None
+    try:
+        dec = Decimal(str(val).strip())
+        return dec if dec.is_finite() else None
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def fmt_money(val: Decimal) -> str:
+    """Format Decimal monetary value cleanly with 2 decimal places."""
+    return format(val.quantize(_QUANT_2DP, rounding=ROUND_HALF_UP), "f")
+
+
+def parse_iso_date(raw: str | None) -> date:
+    """Parse strict yyyy-mm-dd ISO date string."""
+    if not isinstance(raw, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw.strip()):
+        raise ValueError("Date must be in yyyy-mm-dd format.")
+    return date.fromisoformat(raw.strip())
+
+
+def month_range(month_str: str) -> tuple[str, str]:
+    """Return inclusive (first_day, last_day) ISO dates for `YYYY-MM`."""
+    match = _MONTH_RE.match((month_str or "").strip())
+    if not match:
+        raise ValueError("month must be in YYYY-MM format (e.g. 2026-12).")
+    year = int(match.group(1))
+    month = int(match.group(2))
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last_day:02d}"
+
+
+def financial_year_range(year: int) -> tuple[str, str]:
+    """
+    Return inclusive (from_date, to_date) for an Indian financial year
+    starting April 1 of `year` and ending March 31 of `year + 1`.
+    """
+    if isinstance(year, bool) or not isinstance(year, int) or year < 2000 or year > 2100:
+        raise ValueError("Financial year must be a 4-digit year between 2000 and 2100.")
+    return f"{year:04d}-04-01", f"{year + 1:04d}-03-31"
+
+
+def current_financial_year_start(today: date | None = None) -> int:
+    """Return the starting calendar year of the current Indian financial year."""
+    ref = today or ist_today()
+    return ref.year if ref.month >= 4 else ref.year - 1
+
+
+def current_fy_quarter_range(today: date | None = None, *, offset_quarters: int = 0) -> tuple[str, str]:
+    """Compute inclusive start/end dates for the Indian FY quarter (Apr-Jun, Jul-Sep, Oct-Dec, Jan-Mar)."""
+    ref = today or ist_today()
+    # Map calendar month 1..12 into 0-based quarter index within calendar year
+    cal_q_start_month = ((ref.month - 1) // 3) * 3 + 1
+    total_quarters = (ref.year * 4) + ((cal_q_start_month - 1) // 3) + offset_quarters
+    q_year, q_idx = divmod(total_quarters, 4)
+    start_month = q_idx * 3 + 1
+    end_month = start_month + 2
+    end_day = calendar.monthrange(q_year, end_month)[1]
+    return (
+        f"{q_year:04d}-{start_month:02d}-01",
+        f"{q_year:04d}-{end_month:02d}-{end_day:02d}",
+    )
+
+
+def resolve_relative_period(text: str, today: date | None = None) -> dict[str, str]:
+    """
+    Resolve natural-language period phrases (computed in Asia/Kolkata) into
+    inclusive `{"from": "YYYY-MM-DD", "to": "YYYY-MM-DD", "label": ...}`.
+    """
+    ref = today or ist_today()
+    cleaned = " ".join((text or "").strip().lower().split())
+    if not cleaned or cleaned in ("this month", "current month", "mtd"):
+        last_day = calendar.monthrange(ref.year, ref.month)[1]
+        return {
+            "from": f"{ref.year:04d}-{ref.month:02d}-01",
+            "to": f"{ref.year:04d}-{ref.month:02d}-{last_day:02d}",
+            "label": f"{ref.year:04d}-{ref.month:02d} (this month)",
+        }
+
+    if cleaned in ("last month", "previous month"):
+        prev_last = ref.replace(day=1) - timedelta(days=1)
+        return {
+            "from": f"{prev_last.year:04d}-{prev_last.month:02d}-01",
+            "to": prev_last.isoformat(),
+            "label": f"{prev_last.year:04d}-{prev_last.month:02d} (last month)",
+        }
+
+    if cleaned in ("this quarter", "current quarter"):
+        start, end = current_fy_quarter_range(ref, offset_quarters=0)
+        return {"from": start, "to": end, "label": "this quarter"}
+
+    if cleaned in ("last quarter", "previous quarter"):
+        start, end = current_fy_quarter_range(ref, offset_quarters=-1)
+        return {"from": start, "to": end, "label": "last quarter"}
+
+    if cleaned in ("this financial year", "this fy", "current financial year", "current fy", "ytd"):
+        fy_start = current_financial_year_start(ref)
+        start, end = financial_year_range(fy_start)
+        return {"from": start, "to": end, "label": f"FY {fy_start}-{str(fy_start + 1)[-2:]}"}
+
+    if cleaned in ("last financial year", "last fy", "previous financial year", "previous fy"):
+        fy_start = current_financial_year_start(ref) - 1
+        start, end = financial_year_range(fy_start)
+        return {"from": start, "to": end, "label": f"FY {fy_start}-{str(fy_start + 1)[-2:]}"}
+
+    if cleaned == "today":
+        iso = ref.isoformat()
+        return {"from": iso, "to": iso, "label": "today"}
+
+    if cleaned == "yesterday":
+        y = (ref - timedelta(days=1)).isoformat()
+        return {"from": y, "to": y, "label": "yesterday"}
+
+    days_match = _LAST_DAYS_RE.search(cleaned)
+    if days_match:
+        days = max(1, min(3650, int(days_match.group(1))))
+        start = (ref - timedelta(days=days - 1)).isoformat()
+        return {"from": start, "to": ref.isoformat(), "label": f"last {days} days"}
+
+    if _MONTH_RE.match(cleaned):
+        start, end = month_range(cleaned)
+        return {"from": start, "to": end, "label": cleaned}
+
+    fy_match = _FY_YEAR_RE.match(cleaned)
+    if fy_match:
+        start, end = financial_year_range(int(fy_match.group(1)))
+        yr = int(fy_match.group(1))
+        return {"from": start, "to": end, "label": f"FY {yr}-{str(yr + 1)[-2:]}"}
+
+    # Fallback: default to current month cleanly
+    last_day = calendar.monthrange(ref.year, ref.month)[1]
+    return {
+        "from": f"{ref.year:04d}-{ref.month:02d}-01",
+        "to": f"{ref.year:04d}-{ref.month:02d}-{last_day:02d}",
+        "label": "this month (default)",
+    }
+
+
+def previous_period_range(from_date: str, to_date: str) -> tuple[str, str]:
+    """Return an immediately preceding period of identical inclusive day count."""
+    d_from = parse_iso_date(from_date)
+    d_to = parse_iso_date(to_date)
+    if d_to < d_from:
+        raise ValueError("'to' date must be on or after 'from' date.")
+    span_days = (d_to - d_from).days + 1
+    prev_to = d_from - timedelta(days=1)
+    prev_from = prev_to - timedelta(days=span_days - 1)
+    return prev_from.isoformat(), prev_to.isoformat()
+
+
+def normalize_currency(raw: Any) -> str:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().upper()
+    return DEFAULT_CURRENCY
+
+
+def filter_expenses_for_analytics(
+    items: list[dict[str, Any]],
+    *,
+    include_unreviewed: bool = False,
+    category: str | None = None,
+    vendor: str | None = None,
+    min_amount: Decimal | None = None,
+    max_amount: Decimal | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Apply deterministic status inclusion rule + optional attribute filters.
+
+    VALIDATED and CONFIRMED are included by default; NEEDS_REVIEW is excluded
+    unless `include_unreviewed=True`, and always counted before returning.
+    """
+    allowed_statuses = set(INCLUDED_ANALYTICS_STATUSES)
+    if include_unreviewed:
+        allowed_statuses.add("NEEDS_REVIEW")
+
+    cat_needle = category.strip().lower() if isinstance(category, str) and category.strip() else None
+    vendor_needle = vendor.strip().lower() if isinstance(vendor, str) and vendor.strip() else None
+
+    included: list[dict[str, Any]] = []
+    excluded_needs_review = 0
+
+    for item in items:
+        if cat_needle:
+            item_cat = str(item.get("category") or "Uncategorised").strip().lower()
+            if cat_needle == "__uncategorised__":
+                if item.get("category"):
+                    continue
+            elif item_cat != cat_needle:
+                continue
+
+        if vendor_needle:
+            vname = str(item.get("vendorName") or "").lower()
+            vkey = str(item.get("vendorKey") or "").lower()
+            if vendor_needle not in vname and vendor_needle not in vkey:
+                continue
+
+        total_dec = to_decimal(item.get("total"))
+        if min_amount is not None:
+            if total_dec is None or total_dec < min_amount:
+                continue
+        if max_amount is not None:
+            if total_dec is None or total_dec > max_amount:
+                continue
+
+        status = str(item.get("status") or "").upper()
+        if status in allowed_statuses:
+            included.append(item)
+        elif status == "NEEDS_REVIEW" and not include_unreviewed:
+            excluded_needs_review += 1
+
+    return included, excluded_needs_review
+
+
+def _week_bucket_start(invoice_date_str: str) -> str:
+    """Map an ISO date string to the Monday (yyyy-mm-dd) starting its ISO week."""
+    dt = date.fromisoformat(invoice_date_str)
+    monday = dt - timedelta(days=dt.weekday())
+    return monday.isoformat()
+
+
+def _currency_sort_key(cur: str) -> tuple[int, str]:
+    return (0 if cur == DEFAULT_CURRENCY else 1, cur)
+
+
+def _review_exclusion_message(count: int) -> str | None:
+    if count <= 0:
+        return None
+    noun = "item still needs" if count == 1 else "items still need"
+    return f"{count} {noun} review and {'is' if count == 1 else 'are'} not included"
+
+
+def compute_analytics_summary(
+    items: list[dict[str, Any]],
+    prev_items: list[dict[str, Any]],
+    *,
+    from_date: str,
+    to_date: str,
+    prev_from: str,
+    prev_to: str,
+    include_unreviewed: bool = False,
+    global_backlog_count: int | None = None,
+) -> dict[str, Any]:
+    """Compute complete analytics dashboard summary using pure Decimal arithmetic."""
+    included, excluded_review = filter_expenses_for_analytics(
+        items, include_unreviewed=include_unreviewed
+    )
+    prev_included, _ = filter_expenses_for_analytics(
+        prev_items, include_unreviewed=include_unreviewed
+    )
+
+    cur_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    cur_counts: dict[str, int] = defaultdict(int)
+    cur_tax_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    prev_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    prev_counts: dict[str, int] = defaultdict(int)
+
+    cat_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    cat_counts: dict[tuple[str, str], int] = defaultdict(int)
+    month_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    month_counts: dict[tuple[str, str], int] = defaultdict(int)
+    week_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    week_counts: dict[tuple[str, str], int] = defaultdict(int)
+    vendor_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    vendor_counts: dict[tuple[str, str], int] = defaultdict(int)
+    vendor_labels: dict[tuple[str, str], str] = {}
+
+    uncategorised_in_period = 0
+
+    for exp in included:
+        cur = normalize_currency(exp.get("currency"))
+        total_dec = to_decimal(exp.get("total")) or Decimal("0")
+        tax_dec = to_decimal(exp.get("tax")) or Decimal("0")
+        cur_totals[cur] += total_dec
+        cur_counts[cur] += 1
+        cur_tax_totals[cur] += tax_dec
+
+        cat = str(exp.get("category") or "").strip() or "Uncategorised"
+        if cat == "Uncategorised":
+            uncategorised_in_period += 1
+        cat_sums[(cur, cat)] += total_dec
+        cat_counts[(cur, cat)] += 1
+
+        inv_date = str(exp.get("invoiceDate") or "").strip()
+        if len(inv_date) >= 7:
+            month_key = inv_date[:7]
+            month_sums[(cur, month_key)] += total_dec
+            month_counts[(cur, month_key)] += 1
+            try:
+                wk = _week_bucket_start(inv_date[:10])
+                week_sums[(cur, wk)] += total_dec
+                week_counts[(cur, wk)] += 1
+            except ValueError:
+                pass
+
+        vkey = str(exp.get("vendorKey") or "").strip() or str(exp.get("vendorName") or "Unknown").strip().lower()
+        vname = str(exp.get("vendorName") or "Unknown").strip() or "Unknown"
+        vendor_sums[(cur, vkey)] += total_dec
+        vendor_counts[(cur, vkey)] += 1
+        vendor_labels[(cur, vkey)] = vname
+
+    for exp in prev_included:
+        cur = normalize_currency(exp.get("currency"))
+        total_dec = to_decimal(exp.get("total")) or Decimal("0")
+        prev_totals[cur] += total_dec
+        prev_counts[cur] += 1
+
+    all_currencies = sorted(
+        set(cur_totals.keys()) | set(prev_totals.keys()),
+        key=_currency_sort_key,
+    )
+    if not all_currencies:
+        all_currencies = [DEFAULT_CURRENCY]
+
+    currency_summaries: list[dict[str, Any]] = []
+    for cur in all_currencies:
+        tot = cur_totals[cur]
+        cnt = cur_counts[cur]
+        tax_tot = cur_tax_totals[cur]
+        avg = (tot / Decimal(cnt)) if cnt > 0 else Decimal("0")
+        prev_tot = prev_totals[cur]
+        prev_cnt = prev_counts[cur]
+        change_amt = tot - prev_tot
+        change_pct: str | None = None
+        if prev_tot > Decimal("0"):
+            pct = (change_amt / prev_tot) * Decimal("100")
+            change_pct = fmt_money(pct)
+
+        currency_summaries.append(
+            {
+                "currency": cur,
+                "totalSpend": fmt_money(tot),
+                "totalTax": fmt_money(tax_tot),
+                "expenseCount": cnt,
+                "averageBill": fmt_money(avg),
+                "previousTotalSpend": fmt_money(prev_tot),
+                "previousExpenseCount": prev_cnt,
+                "changeAmount": fmt_money(change_amt),
+                "changePercent": change_pct,
+            }
+        )
+
+    by_category = [
+        {
+            "currency": cur,
+            "category": cat,
+            "totalSpend": fmt_money(total_dec),
+            "count": cat_counts[(cur, cat)],
+            "averageBill": fmt_money(total_dec / Decimal(cat_counts[(cur, cat)])),
+        }
+        for (cur, cat), total_dec in sorted(
+            cat_sums.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), -kv[1], kv[0][1]),
+        )
+    ]
+
+    by_month = [
+        {
+            "currency": cur,
+            "month": month_key,
+            "totalSpend": fmt_money(total_dec),
+            "count": month_counts[(cur, month_key)],
+        }
+        for (cur, month_key), total_dec in sorted(
+            month_sums.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), kv[0][1]),
+        )
+    ]
+
+    by_week = [
+        {
+            "currency": cur,
+            "weekStart": wk,
+            "totalSpend": fmt_money(total_dec),
+            "count": week_counts[(cur, wk)],
+        }
+        for (cur, wk), total_dec in sorted(
+            week_sums.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), kv[0][1]),
+        )
+    ]
+
+    top_vendors: list[dict[str, Any]] = []
+    for cur in all_currencies:
+        cur_vendors = [
+            ((cur_k, vkey), total_dec)
+            for (cur_k, vkey), total_dec in vendor_sums.items()
+            if cur_k == cur
+        ]
+        cur_vendors.sort(key=lambda kv: (-kv[1], vendor_labels[kv[0]].lower()))
+        for (cur_k, vkey), total_dec in cur_vendors[:10]:
+            cnt = vendor_counts[(cur_k, vkey)]
+            top_vendors.append(
+                {
+                    "currency": cur_k,
+                    "vendorKey": vkey,
+                    "vendorName": vendor_labels[(cur_k, vkey)],
+                    "totalSpend": fmt_money(total_dec),
+                    "count": cnt,
+                    "averageBill": fmt_money(total_dec / Decimal(cnt)),
+                }
+            )
+
+    review_backlog = max(
+        excluded_review,
+        int(global_backlog_count) if global_backlog_count is not None else excluded_review,
+    )
+
+    return {
+        "period": {"from": from_date, "to": to_date},
+        "previousPeriod": {"from": prev_from, "to": prev_to},
+        "includeUnreviewed": include_unreviewed,
+        "includedStatuses": list(INCLUDED_ANALYTICS_STATUSES)
+        + (["NEEDS_REVIEW"] if include_unreviewed else []),
+        "excludedNeedsReviewCount": excluded_review,
+        "reviewNotice": _review_exclusion_message(excluded_review),
+        "reviewBacklogCount": review_backlog,
+        "uncategorisedCount": uncategorised_in_period,
+        "expenseCount": sum(cur_counts.values()),
+        "currencies": currency_summaries,
+        "byCategory": by_category,
+        "byMonth": by_month,
+        "byWeek": by_week,
+        "topVendors": top_vendors,
+    }
+
+
+def compute_gst_summary(
+    items: list[dict[str, Any]],
+    *,
+    period_label: str,
+    from_date: str,
+    to_date: str,
+    include_unreviewed: bool = False,
+) -> dict[str, Any]:
+    """Compute extracted GST/tax totals per currency, per vendor (with GSTIN), and missing-GSTIN rows."""
+    included, excluded_review = filter_expenses_for_analytics(
+        items, include_unreviewed=include_unreviewed
+    )
+
+    tax_by_currency: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    spend_by_currency: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    counts_by_currency: dict[str, int] = defaultdict(int)
+
+    vendor_tax: dict[tuple[str, str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    vendor_spend: dict[tuple[str, str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    vendor_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    vendor_names: dict[tuple[str, str, str], str] = {}
+
+    missing_gstin: list[dict[str, Any]] = []
+
+    for exp in included:
+        cur = normalize_currency(exp.get("currency"))
+        total_dec = to_decimal(exp.get("total")) or Decimal("0")
+        tax_dec = to_decimal(exp.get("tax")) or Decimal("0")
+        gstin = str(exp.get("gstin") or "").strip().upper()
+        vname = str(exp.get("vendorName") or "Unknown").strip() or "Unknown"
+        vkey = str(exp.get("vendorKey") or "").strip() or vname.lower()
+
+        tax_by_currency[cur] += tax_dec
+        spend_by_currency[cur] += total_dec
+        counts_by_currency[cur] += 1
+
+        bucket = (cur, vkey, gstin)
+        vendor_tax[bucket] += tax_dec
+        vendor_spend[bucket] += total_dec
+        vendor_counts[bucket] += 1
+        vendor_names[bucket] = vname
+
+        if not gstin:
+            missing_gstin.append(
+                {
+                    "expenseId": exp.get("expenseId"),
+                    "receiptId": exp.get("receiptId") or exp.get("expenseId"),
+                    "vendorName": vname,
+                    "invoiceDate": exp.get("invoiceDate"),
+                    "currency": cur,
+                    "total": fmt_money(total_dec),
+                    "tax": fmt_money(tax_dec),
+                    "status": exp.get("status"),
+                }
+            )
+
+    currencies_list = sorted(spend_by_currency.keys(), key=_currency_sort_key) or [DEFAULT_CURRENCY]
+    currency_summaries = [
+        {
+            "currency": cur,
+            "totalTax": fmt_money(tax_by_currency[cur]),
+            "totalSpend": fmt_money(spend_by_currency[cur]),
+            "expenseCount": counts_by_currency[cur],
+        }
+        for cur in currencies_list
+    ]
+
+    by_vendor = [
+        {
+            "currency": cur,
+            "vendorName": vendor_names[(cur, vkey, gstin)],
+            "vendorKey": vkey,
+            "gstin": gstin or None,
+            "totalTax": fmt_money(tax_val),
+            "totalSpend": fmt_money(vendor_spend[(cur, vkey, gstin)]),
+            "expenseCount": vendor_counts[(cur, vkey, gstin)],
+        }
+        for (cur, vkey, gstin), tax_val in sorted(
+            vendor_tax.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), -kv[1], vendor_names[kv[0]].lower()),
+        )
+    ]
+
+    missing_gstin.sort(key=lambda r: str(r.get("invoiceDate") or ""), reverse=True)
+
+    return {
+        "disclaimer": GST_DISCLAIMER,
+        "periodLabel": period_label,
+        "period": {"from": from_date, "to": to_date},
+        "includeUnreviewed": include_unreviewed,
+        "excludedNeedsReviewCount": excluded_review,
+        "reviewNotice": _review_exclusion_message(excluded_review),
+        "currencies": currency_summaries,
+        "byVendor": by_vendor,
+        "missingGstinExpenses": missing_gstin,
+    }
+
+
+def aggregate_expenses(
+    items: list[dict[str, Any]],
+    *,
+    group_by: str,
+    metric: str,
+    excluded_review_count: int = 0,
+    include_unreviewed: bool = False,
+) -> dict[str, Any]:
+    """Deterministically group and aggregate pre-filtered expenses without mixing currencies."""
+    valid_groups = {"category", "vendor", "month", "week"}
+    valid_metrics = {"sum", "count", "avg"}
+    if group_by not in valid_groups:
+        raise ValueError(f"group_by must be one of {sorted(valid_groups)}.")
+    if metric not in valid_metrics:
+        raise ValueError(f"metric must be one of {sorted(valid_metrics)}.")
+
+    sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    currency_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    currency_counts: dict[str, int] = defaultdict(int)
+
+    for exp in items:
+        cur = normalize_currency(exp.get("currency"))
+        amt = to_decimal(exp.get("total")) or Decimal("0")
+        inv_date = str(exp.get("invoiceDate") or "").strip()
+
+        if group_by == "category":
+            label = str(exp.get("category") or "").strip() or "Uncategorised"
+        elif group_by == "vendor":
+            label = str(exp.get("vendorName") or "Unknown").strip() or "Unknown"
+        elif group_by == "month":
+            label = inv_date[:7] if len(inv_date) >= 7 else "Unknown"
+        else:
+            try:
+                label = _week_bucket_start(inv_date[:10]) if len(inv_date) >= 10 else "Unknown"
+            except ValueError:
+                label = "Unknown"
+
+        sums[(cur, label)] += amt
+        counts[(cur, label)] += 1
+        currency_totals[cur] += amt
+        currency_counts[cur] += 1
+
+    rows: list[dict[str, Any]] = []
+    for (cur, label), total_dec in sums.items():
+        cnt = counts[(cur, label)]
+        avg_dec = (total_dec / Decimal(cnt)) if cnt > 0 else Decimal("0")
+        val = total_dec if metric == "sum" else (Decimal(cnt) if metric == "count" else avg_dec)
+        rows.append(
+            {
+                "currency": cur,
+                "group": label,
+                "value": str(cnt) if metric == "count" else fmt_money(val),
+                "sum": fmt_money(total_dec),
+                "count": cnt,
+                "avg": fmt_money(avg_dec),
+                "formattedTotal": f"{cur} {fmt_money(total_dec)}",
+            }
+        )
+
+    if group_by in ("month", "week"):
+        rows.sort(key=lambda r: (_currency_sort_key(r["currency"]), r["group"]))
+    else:
+        rows.sort(key=lambda r: (_currency_sort_key(r["currency"]), -Decimal(r["value"]), r["group"]))
+
+    totals_by_currency = [
+        {
+            "currency": cur,
+            "total": fmt_money(currency_totals[cur]),
+            "formattedTotal": f"{cur} {fmt_money(currency_totals[cur])}",
+            "count": currency_counts[cur],
+            "avg": fmt_money(
+                currency_totals[cur] / Decimal(currency_counts[cur])
+                if currency_counts[cur] > 0
+                else Decimal("0")
+            ),
+        }
+        for cur in sorted(currency_totals.keys(), key=_currency_sort_key)
+    ]
+
+    return {
+        "groupBy": group_by,
+        "metric": metric,
+        "includeUnreviewed": include_unreviewed,
+        "excludedNeedsReviewCount": excluded_review_count,
+        "reviewNotice": _review_exclusion_message(excluded_review_count),
+        "totalsByCurrency": totals_by_currency,
+        "groups": rows,
+    }
+
+
+def compare_expense_periods(
+    items_a: list[dict[str, Any]],
+    items_b: list[dict[str, Any]],
+    *,
+    period_a: tuple[str, str],
+    period_b: tuple[str, str],
+    group_by: str | None = None,
+    excluded_a: int = 0,
+    excluded_b: int = 0,
+    include_unreviewed: bool = False,
+) -> dict[str, Any]:
+    """Compare two periods deterministically in Decimal per currency (never mixed)."""
+    sums_a: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    cnts_a: dict[str, int] = defaultdict(int)
+    sums_b: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    cnts_b: dict[str, int] = defaultdict(int)
+
+    for exp in items_a:
+        cur = normalize_currency(exp.get("currency"))
+        sums_a[cur] += to_decimal(exp.get("total")) or Decimal("0")
+        cnts_a[cur] += 1
+
+    for exp in items_b:
+        cur = normalize_currency(exp.get("currency"))
+        sums_b[cur] += to_decimal(exp.get("total")) or Decimal("0")
+        cnts_b[cur] += 1
+
+    currencies = sorted(set(sums_a.keys()) | set(sums_b.keys()), key=_currency_sort_key) or [DEFAULT_CURRENCY]
+    comparisons: list[dict[str, Any]] = []
+    for cur in currencies:
+        a_tot = sums_a[cur]
+        b_tot = sums_b[cur]
+        diff = a_tot - b_tot
+        pct_change = fmt_money((diff / b_tot) * Decimal("100")) if b_tot > Decimal("0") else None
+        comparisons.append(
+            {
+                "currency": cur,
+                "periodATotal": fmt_money(a_tot),
+                "periodACount": cnts_a[cur],
+                "periodBTotal": fmt_money(b_tot),
+                "periodBCount": cnts_b[cur],
+                "difference": fmt_money(diff),
+                "percentChange": pct_change,
+            }
+        )
+
+    breakdown: list[dict[str, Any]] = []
+    if group_by in ("category", "vendor"):
+        grp_a: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+        grp_b: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+        for exp in items_a:
+            cur = normalize_currency(exp.get("currency"))
+            lbl = str(exp.get("category" if group_by == "category" else "vendorName") or "Unknown").strip() or "Unknown"
+            grp_a[(cur, lbl)] += to_decimal(exp.get("total")) or Decimal("0")
+        for exp in items_b:
+            cur = normalize_currency(exp.get("currency"))
+            lbl = str(exp.get("category" if group_by == "category" else "vendorName") or "Unknown").strip() or "Unknown"
+            grp_b[(cur, lbl)] += to_decimal(exp.get("total")) or Decimal("0")
+        for cur, lbl in sorted(set(grp_a.keys()) | set(grp_b.keys()), key=lambda k: (_currency_sort_key(k[0]), -grp_a[k], k[1])):
+            va = grp_a[(cur, lbl)]
+            vb = grp_b[(cur, lbl)]
+            breakdown.append(
+                {
+                    "currency": cur,
+                    "group": lbl,
+                    "periodATotal": fmt_money(va),
+                    "periodBTotal": fmt_money(vb),
+                    "difference": fmt_money(va - vb),
+                }
+            )
+
+    return {
+        "periodA": {"from": period_a[0], "to": period_a[1]},
+        "periodB": {"from": period_b[0], "to": period_b[1]},
+        "includeUnreviewed": include_unreviewed,
+        "excludedNeedsReviewCount": {"periodA": excluded_a, "periodB": excluded_b},
+        "comparisons": comparisons,
+        "breakdown": breakdown[:25],
+    }

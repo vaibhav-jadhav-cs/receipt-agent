@@ -1,0 +1,46 @@
+{
+  "DocumentMetadata": { "Pages": 1 },
+  "ExpenseDocuments": [
+    {
+      "ExpenseIndex": 1,
+      "SummaryFields": [
+        {
+          "Type": { "Text": "VENDOR_NAME", "Confidence": 97.0 },
+          "ValueDetection": { "Text": "Metro Stationery Mart", "Confidence": 96.5 }
+        },
+        {
+          "Type": { "Text": "INVOICE_RECEIPT_DATE", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "10/12/2026", "Confidence": 94.0 }
+        },
+        {
+          "Type": { "Text": "TAX_PAYER_ID", "Confidence": 96.0 },
+          "ValueDetection": { "Text": "29ABCDE1234F1ZW", "Confidence": 95.0 }
+        },
+        {
+          "Type": { "Text": "TAX", "Confidence": 94.0 },
+          "LabelDetection": { "Text": "CGST @ 9%", "Confidence": 93.0 },
+          "ValueDetection": { "Text": "90.00", "Confidence": 92.5 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TAX", "Confidence": 94.0 },
+          "LabelDetection": { "Text": "SGST @ 9%", "Confidence": 93.0 },
+          "ValueDetection": { "Text": "90.00", "Confidence": 91.5 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TOTAL_TAX", "Confidence": 95.0 },
+          "LabelDetection": { "Text": "Total GST", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "180.00", "Confidence": 95.0 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TOTAL", "Confidence": 98.0 },
+          "ValueDetection": { "Text": "1180.00", "Confidence": 97.2 },
+          "Currency": { "Code": "INR" }
+        }
+      ],
+      "LineItemGroups": []
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "DocumentMetadata": { "Pages": 1 },
+  "ExpenseDocuments": [
+    {
+      "ExpenseIndex": 1,
+      "SummaryFields": [
+        {
+          "Type": { "Text": "VENDOR_NAME", "Confidence": 93.0 },
+          "ValueDetection": { "Text": "Bharat Heavy Hardware", "Confidence": 92.0 }
+        },
+        {
+          "Type": { "Text": "INVOICE_RECEIPT_DATE", "Confidence": 92.0 },
+          "ValueDetection": { "Text": "15/12/2026", "Confidence": 91.0 }
+        },
+        {
+          "Type": { "Text": "TOTAL_TAX", "Confidence": 91.0 },
+          "ValueDetection": { "Text": "Rs. 19,000.10", "Confidence": 90.0 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TOTAL", "Confidence": 96.0 },
+          "ValueDetection": { "Text": "Rs. 1,19,000.60", "Confidence": 95.0 },
+          "Currency": { "Code": "INR" }
+        }
+      ],
+      "Blocks": [
+        { "Id": "l-1", "BlockType": "LINE", "Text": "Taxable Value : Rs. 1,00,000.50", "Confidence": 89.5 },
+        { "Id": "l-2", "BlockType": "LINE", "Text": "C.G.S.T @ 9%  ₹ 9,000.05", "Confidence": 87.2 },
+        { "Id": "l-3", "BlockType": "LINE", "Text": "S.G.S.T 9% : INR 9,000.05/-", "Confidence": 86.8 },
+        { "Id": "l-4", "BlockType": "LINE", "Text": "GST CESS @ 1%  Rs 1,000.00", "Confidence": 84.0 },
+        { "Id": "l-5", "BlockType": "LINE", "Text": "Grand Total Rs. 1,19,000.60", "Confidence": 94.0 }
+      ],
+      "LineItemGroups": []
+    }
+  ]
+}

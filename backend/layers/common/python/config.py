@@ -1,0 +1,265 @@
+"""Shared configuration constants and environment accessors."""
+
+from __future__ import annotations
+
+import os
+from decimal import Decimal, InvalidOperation
+from enum import StrEnum
+
+MAX_UPLOAD_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MB
+MAX_BEDROCK_IMAGE_BYTES: int = 3_750_000  # 3.75 MB Bedrock Converse inline image limit
+MAX_BEDROCK_IMAGE_DIMENSION: int = 4096  # Max width/height before resizing for Bedrock
+MAX_BEDROCK_PDF_BYTES: int = 4_500_000  # 4.5 MB Bedrock Converse inline PDF document limit
+MAX_BEDROCK_FILE_BYTES: int = MAX_BEDROCK_PDF_BYTES
+PRESIGN_EXPIRY_SECONDS: int = 300  # 5 minutes
+PROCESSED_PREFIX: str = "processed"
+EXPORTS_PREFIX: str = "exports"
+EXPORT_PRESIGN_EXPIRY_SECONDS: int = 900  # 15 minutes
+MAX_EXPORT_EXPENSES: int = 5000
+EXPORT_DISCLAIMER: str = (
+    "Prepared from extracted data for your accountant. Not a GST return. Verify before filing."
+)
+DEFAULT_DATE_ORDER: str = os.environ.get("DEFAULT_DATE_ORDER", "DMY").strip().upper()
+MAX_EDIT_HISTORY_ENTRIES: int = 20
+MAX_CATEGORY_RATIONALE_LEN: int = 200
+LOW_CATEGORY_CONFIDENCE_THRESHOLD: float = 0.6
+
+# Step 5: Analytics, Chat Agent & Insights configuration
+IST_TIMEZONE_NAME: str = "Asia/Kolkata"
+DEFAULT_CURRENCY: str = "INR"
+INCLUDED_ANALYTICS_STATUSES: tuple[str, ...] = ("VALIDATED", "CONFIRMED")
+GST_DISCLAIMER: str = "Based on extracted tax amounts. Verify with your accountant."
+MAX_CHAT_MESSAGE_CHARS: int = 1000
+MAX_CHAT_HISTORY_MESSAGES: int = 10
+CHAT_SESSION_TTL_SECONDS: int = 24 * 60 * 60  # 24 hours
+MAX_CHAT_TOOL_CALLS: int = 6
+MAX_CHAT_ROWS_PER_CALL: int = 1000
+CHAT_AGENT_TIMEOUT_SECONDS: float = 18.0
+CHAT_BEDROCK_MAX_TOKENS: int = 1024
+DEFAULT_SPEND_SPIKE_MIN_AMOUNT: Decimal = Decimal("2000")
+DEFAULT_NEW_VENDOR_LARGE_THRESHOLD: Decimal = Decimal("5000")
+
+# LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
+SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")
+LLM_FALLBACK_FAILED_CODE: str = "LLM_FALLBACK_FAILED"
+
+DEFAULT_CATEGORIES: tuple[str, ...] = (
+    "Groceries",
+    "Food & Dining",
+    "Transport",
+    "Fuel",
+    "Utilities",
+    "Rent",
+    "Office Supplies",
+    "Software & Subscriptions",
+    "Travel",
+    "Healthcare",
+    "Shopping",
+    "Entertainment",
+    "Business Services",
+    "Taxes & Fees",
+    "Other",
+)
+
+ALLOWED_CONTENT_TYPES: dict[str, str] = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "application/pdf": "pdf",
+}
+
+EXT_TO_CONTENT_TYPE: dict[str, str] = {
+    ext: mime for mime, ext in ALLOWED_CONTENT_TYPES.items()
+}
+
+
+class ReceiptStatus(StrEnum):
+    """Lifecycle statuses for a receipt across Steps 1-4."""
+
+    UPLOADING = "UPLOADING"
+    UPLOADED = "UPLOADED"
+    PROCESSING = "PROCESSING"
+    EXTRACTED = "EXTRACTED"
+    PROCESSED = "PROCESSED"
+    FAILED = "FAILED"
+
+
+class ExpenseStatus(StrEnum):
+    """Lifecycle statuses for an extracted expense."""
+
+    PENDING_VALIDATION = "PENDING_VALIDATION"
+    VALIDATED = "VALIDATED"
+    NEEDS_REVIEW = "NEEDS_REVIEW"
+    CONFIRMED = "CONFIRMED"
+
+
+class CategorySource(StrEnum):
+    """Provenance of an expense's assigned category."""
+
+    RULE = "RULE"
+    AGENT = "AGENT"
+    USER = "USER"
+
+
+def get_receipts_bucket() -> str:
+    bucket = os.environ.get("RECEIPTS_BUCKET", "").strip()
+    if not bucket:
+        raise RuntimeError("RECEIPTS_BUCKET environment variable is not set.")
+    return bucket
+
+
+def get_receipts_table_name() -> str:
+    table_name = os.environ.get("RECEIPTS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("RECEIPTS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_expenses_table_name() -> str:
+    table_name = os.environ.get("EXPENSES_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("EXPENSES_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_categories_table_name() -> str:
+    table_name = os.environ.get("CATEGORIES_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("CATEGORIES_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_corrections_table_name() -> str:
+    table_name = os.environ.get("CORRECTIONS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("CORRECTIONS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_usage_counters_table_name() -> str:
+    table_name = os.environ.get("USAGE_COUNTERS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("USAGE_COUNTERS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_state_machine_arn() -> str:
+    arn = os.environ.get("STATE_MACHINE_ARN", "").strip()
+    if not arn:
+        raise RuntimeError("STATE_MACHINE_ARN environment variable is not set.")
+    return arn
+
+
+def get_bedrock_model_id() -> str:
+    return os.environ.get("BEDROCK_MODEL_ID", "").strip()
+
+
+def get_categorizer_model_id() -> str:
+    return os.environ.get("CATEGORIZER_MODEL_ID", "").strip()
+
+
+def get_confidence_threshold() -> float:
+    raw = os.environ.get("CONFIDENCE_THRESHOLD", "80").strip()
+    try:
+        return float(raw)
+    except ValueError:
+        return 80.0
+
+
+def get_max_fallback_per_user_per_day() -> int:
+    raw = os.environ.get("MAX_FALLBACK_PER_USER_PER_DAY", "20").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 20
+
+
+def get_max_agent_categorisations_per_user_per_day() -> int:
+    raw = os.environ.get("MAX_AGENT_CATEGORISATIONS_PER_USER_PER_DAY", "100").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 100
+
+
+def get_max_receipt_age_days() -> int:
+    raw = os.environ.get("MAX_RECEIPT_AGE_DAYS", "730").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 730
+
+
+def get_vendor_fuzzy_cutoff() -> float:
+    raw = os.environ.get("VENDOR_FUZZY_CUTOFF", "0.92").strip()
+    try:
+        val = float(raw)
+        return max(0.0, min(1.0, val))
+    except ValueError:
+        return 0.92
+
+
+def get_log_level() -> str:
+    return os.environ.get("LOG_LEVEL", "INFO").upper()
+
+
+def get_chat_model_id() -> str:
+    return os.environ.get("CHAT_MODEL_ID", "").strip()
+
+
+def get_chat_sessions_table_name() -> str:
+    table_name = os.environ.get("CHAT_SESSIONS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("CHAT_SESSIONS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_insights_table_name() -> str:
+    table_name = os.environ.get("INSIGHTS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("INSIGHTS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_max_chat_messages_per_user_per_day() -> int:
+    raw = os.environ.get("MAX_CHAT_MESSAGES_PER_USER_PER_DAY", "50").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 50
+
+
+def get_spend_spike_min_amount() -> Decimal:
+    raw = os.environ.get("SPEND_SPIKE_MIN_AMOUNT", str(DEFAULT_SPEND_SPIKE_MIN_AMOUNT)).strip()
+    try:
+        val = Decimal(raw)
+        return val if val.is_finite() and val >= Decimal("0") else DEFAULT_SPEND_SPIKE_MIN_AMOUNT
+    except InvalidOperation:
+        return DEFAULT_SPEND_SPIKE_MIN_AMOUNT
+
+
+def get_new_vendor_large_threshold() -> Decimal:
+    raw = os.environ.get(
+        "NEW_VENDOR_LARGE_THRESHOLD", str(DEFAULT_NEW_VENDOR_LARGE_THRESHOLD)
+    ).strip()
+    try:
+        val = Decimal(raw)
+        return (
+            val
+            if val.is_finite() and val >= Decimal("0")
+            else DEFAULT_NEW_VENDOR_LARGE_THRESHOLD
+        )
+    except InvalidOperation:
+        return DEFAULT_NEW_VENDOR_LARGE_THRESHOLD
+
+
+def get_llm_provider() -> str:
+    raw = os.environ.get("LLM_PROVIDER", "bedrock").strip().lower() or "bedrock"
+    return raw
+
+
+def get_gemini_model_id() -> str:
+    return os.environ.get("GEMINI_MODEL_ID", "").strip()
+
+
+def get_gemini_api_key_param() -> str:
+    return os.environ.get("GEMINI_API_KEY_PARAM", "").strip()

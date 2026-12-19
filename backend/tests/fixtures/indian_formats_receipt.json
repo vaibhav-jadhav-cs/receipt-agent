@@ -1,0 +1,67 @@
+{
+  "DocumentMetadata": {
+    "Pages": 1
+  },
+  "ExpenseDocuments": [
+    {
+      "ExpenseIndex": 1,
+      "SummaryFields": [
+        {
+          "Type": { "Text": "VENDOR_NAME", "Confidence": 96.0 },
+          "ValueDetection": { "Text": "Bharat Industrial Equipment Pvt Ltd", "Confidence": 95.0 }
+        },
+        {
+          "Type": { "Text": "INVOICE_RECEIPT_ID", "Confidence": 94.0 },
+          "ValueDetection": { "Text": "BIE/26-27/089", "Confidence": 91.0 }
+        },
+        {
+          "Type": { "Text": "INVOICE_RECEIPT_DATE", "Confidence": 93.0 },
+          "ValueDetection": { "Text": "05/06/2026", "Confidence": 91.5 }
+        },
+        {
+          "Type": { "Text": "SUBTOTAL", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "₹ 1,00,000.50", "Confidence": 94.0 }
+        },
+        {
+          "Type": { "Text": "TOTAL_TAX", "Confidence": 94.0 },
+          "ValueDetection": { "Text": "Rs. 18,000.00/-", "Confidence": 92.0 }
+        },
+        {
+          "Type": { "Text": "TOTAL", "Confidence": 97.0 },
+          "ValueDetection": { "Text": "INR 1,18,000.50", "Confidence": 96.4 }
+        },
+        {
+          "Type": { "Text": "OTHER", "Confidence": 88.0 },
+          "ValueDetection": { "Text": "Reg GSTIN 27AABCU9603R1ZM", "Confidence": 89.0 }
+        }
+      ],
+      "LineItemGroups": [
+        {
+          "LineItemGroupIndex": 1,
+          "LineItems": [
+            {
+              "LineItemExpenseFields": [
+                {
+                  "Type": { "Text": "ITEM", "Confidence": 92.0 },
+                  "ValueDetection": { "Text": "CNC Spindle Assembly", "Confidence": 91.0 }
+                },
+                {
+                  "Type": { "Text": "QUANTITY", "Confidence": 95.0 },
+                  "ValueDetection": { "Text": "1", "Confidence": 95.0 }
+                },
+                {
+                  "Type": { "Text": "UNIT_PRICE", "Confidence": 93.0 },
+                  "ValueDetection": { "Text": "₹ 1,00,000.50", "Confidence": 92.5 }
+                },
+                {
+                  "Type": { "Text": "PRICE", "Confidence": 94.0 },
+                  "ValueDetection": { "Text": "₹ 1,00,000.50", "Confidence": 93.5 }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

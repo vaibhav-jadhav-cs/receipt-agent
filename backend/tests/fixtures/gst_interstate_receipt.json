@@ -1,0 +1,45 @@
+{
+  "DocumentMetadata": { "Pages": 1 },
+  "ExpenseDocuments": [
+    {
+      "ExpenseIndex": 1,
+      "SummaryFields": [
+        {
+          "Type": { "Text": "VENDOR_NAME", "Confidence": 96.0 },
+          "ValueDetection": { "Text": "Apex Cloud Solutions Pvt Ltd", "Confidence": 95.5 }
+        },
+        {
+          "Type": { "Text": "INVOICE_RECEIPT_DATE", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "12/12/2026", "Confidence": 94.5 }
+        },
+        {
+          "Type": { "Text": "TAX_PAYER_ID", "Confidence": 96.0 },
+          "ValueDetection": { "Text": "27AAPFU0939F1ZV", "Confidence": 95.2 }
+        },
+        {
+          "Type": { "Text": "OTHER", "Confidence": 93.0 },
+          "LabelDetection": { "Text": "Taxable Value", "Confidence": 94.0 },
+          "ValueDetection": { "Text": "10,000.00", "Confidence": 93.8 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TAX", "Confidence": 94.0 },
+          "LabelDetection": { "Text": "IGST @ 18%", "Confidence": 93.5 },
+          "ValueDetection": { "Text": "1,800.00", "Confidence": 94.2 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TOTAL_TAX", "Confidence": 95.0 },
+          "ValueDetection": { "Text": "1,800.00", "Confidence": 94.5 },
+          "Currency": { "Code": "INR" }
+        },
+        {
+          "Type": { "Text": "TOTAL", "Confidence": 97.5 },
+          "ValueDetection": { "Text": "11,800.00", "Confidence": 97.0 },
+          "Currency": { "Code": "INR" }
+        }
+      ],
+      "LineItemGroups": []
+    }
+  ]
+}

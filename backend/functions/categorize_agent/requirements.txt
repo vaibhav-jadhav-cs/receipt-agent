@@ -1,0 +1,1 @@
+# strands-agents and its Linux x86_64 wheels are provided by StrandsLayer (built by scripts/build.ps1).

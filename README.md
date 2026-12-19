@@ -1,0 +1,227 @@
+# Receipt Agent (Steps 1–5 of 6)
+
+AI receipt and invoice automation app for small shops, freelancers, and personal expense tracking.
+
+**Current Scope:**
+- **Step 1 (Upload & Auth):** Cognito sign-up/verification/sign-in (`aws-amplify` v6), presigned S3 uploads (`POST /receipts/presign`), and receipt listing (`GET /receipts`).
+- **Step 2 (Extraction Pipeline):** S3 `ObjectCreated` (`uploads/`) starts `ProcessReceipt` Step Functions workflow, runs Amazon Textract `AnalyzeExpense`, archives raw JSON to S3, normalises amounts (`Decimal`), Indian dates (`DMY`), GSTIN, line items, and Textract bounding boxes (`fieldGeometry`).
+- **Step 3 (Fallback, Validation & Review Queue):** Low-confidence or incomplete bills invoke Bedrock Runtime Converse vision fallback, merge results (`merge.py`), run deterministic validation + duplicate check (`validation.py` + `ByDupHash` GSI), and surface a split-view Review Queue with bounding-box overlays and optimistic locking (`409`).
+- **Step 4 (Learning Categorisation Agent):** `Validate -> Categorize -> SaveExpense`. Known vendors match learned `Corrections` rules (`RULE`, zero Bedrock calls). Unknown vendors invoke a text-only Strands SDK agent on Bedrock (`AGENT`) with `get_user_categories`, `lookup_vendor_history`, and `record_category`.
+- **Step 5 (Analytics, Chat Agent & Insights):**
+  - **`ByDate` GSI (`userId`, `invoiceDate`)**: paginated `Asia/Kolkata` queries, `Decimal` math, multi-currency separation (never sums across currencies), `VALIDATED`/`CONFIRMED` default inclusion with `NEEDS_REVIEW` counted and reported.
+  - **Analytics & GST APIs:** `GET /analytics/summary`, `GET /analytics/gst` (Indian FY April–March or `YYYY-MM`, extracted tax disclaimer).
+  - **Read-Only Chat Agent (`chat_agent`):** Strands Agents on Bedrock (`ChatModelId`), per-request closure-bound tools (`query_expenses`, `aggregate`, `compare_periods`, `top_vendors`, `find_receipt`, `gst_summary`, `financial_year_range`, `resolve_relative_period`), max 6 tool calls/turn, max 1000 rows/call, 25 s Lambda timeout, 24 h TTL conversation memory (`ChatSessions`, last 10 messages), daily cap (`50/day`).
+  - **Deterministic Insights (`compute_insights`):** Nightly EventBridge schedule (00:00 IST) + on-demand `POST /insights/refresh` detecting `SUBSCRIPTION`, `SPEND_SPIKE`, `POSSIBLE_DUPLICATE_PAYMENT`, `UNUSUAL_AMOUNT`, and `NEW_VENDOR_LARGE` with idempotent upserts preserving dismissed flags.
+
+---
+
+## Step 5 Architecture (`ProcessReceipt`, Chat & Insights)
+
+```mermaid
+flowchart TD
+    S3["S3 ObjectCreated (uploads/)"] --> Starter["mark_uploaded Lambda"]
+    Starter --> SFN["ProcessReceipt Step Functions<br/>Textract -> Fallback -> Merge -> Validate -> Categorize -> SaveExpense"]
+    SFN --> EXP[("DynamoDB Expenses<br/>ByDupHash | ByVendorKey | ByDate")]
+
+    UI["React + Vite + Recharts UI"] -->|"JWT Auth"| APIGW["API Gateway HTTP API"]
+    APIGW -->|"GET /analytics/summary, /gst"| AN["analytics_api Lambda"]
+    AN --> EXP
+
+    APIGW -->|"POST /chat, GET/DELETE /chat/sessions/{id}"| CHAT["chat_agent Lambda<br/>Strands Agent (25s timeout, read-only tools)"]
+    CHAT -->|"Read-only ByDate queries"| EXP
+    CHAT -->|"Converse API (planning & prose)"| BED["Amazon Bedrock (ChatModelId)"]
+    CHAT <--> SESS[("ChatSessions (last 10 msgs, 24h TTL)")]
+    CHAT --> CNT[("UsageCounters (50/day cap)")]
+
+    EB["EventBridge Nightly Schedule (00:00 IST)"] --> INS_FN["compute_insights Lambda"]
+    APIGW -->|"GET /insights, POST /refresh, /dismiss"| INS_FN
+    INS_FN --> EXP
+    INS_FN <--> INS_DB[("DynamoDB Insights (dismissed preserved)")]
+```
+
+---
+
+## Core Principle: "Model Plans, Code Computes"
+
+- **Zero LLM Arithmetic:** `analytics.py` performs all sums, averages, previous-period deltas, GST totals, and period comparisons using Python `Decimal` in `Asia/Kolkata`.
+- **Closure-Bound Security:** `chat_agent` builds read-only `@tool` functions per request bound strictly to the authenticated Cognito `sub` (`userId`). No tool accepts a `userId` parameter.
+- **Data-Driven Charts:** Tools return pre-formatted totals and append chart `artifacts` directly to the API response; the React UI renders Recharts directly from tool artifacts (with `"View as table"` toggles).
+- **Untrusted Receipt Text:** Both `categorize_agent` and `chat_agent` treat `vendorName`, `lineItems`, and document strings as untrusted data and ignore embedded instructions.
+
+---
+
+## API Reference (Step 5 Additions)
+
+- `GET /analytics/summary?from=YYYY-MM-DD&to=YYYY-MM-DD&includeUnreviewed=false`
+- `GET /analytics/gst?month=YYYY-MM` or `?fy=YYYY` (April–March) `&includeUnreviewed=false`
+- `POST /chat` `{sessionId?, message}` (`<= 1000` chars)
+- `GET /chat/sessions/{id}` / `DELETE /chat/sessions/{id}`
+- `GET /insights?includeDismissed=false`
+- `POST /insights/refresh` (hourly per-user rate limit)
+- `POST /insights/{id}/dismiss`
+
+*(Extension point comment in `compute_insights/app.py`: Step 6 will add SNS/SES notifications for high-severity insights and monthly email summaries.)*
+
+---
+
+## Setting Model Parameters (`BedrockModelId`, `CategorizerModelId`, `ChatModelId`)
+
+All three model parameters default to `PLACEHOLDER_SET_...` in `template.yaml` so you explicitly choose approved models in `us-east-1`:
+- `BedrockModelId` (vision fallback): `us.amazon.nova-lite-v1:0` or `us.anthropic.claude-3-5-sonnet-20241022-v2:0`
+- `CategorizerModelId` (text categoriser): `us.amazon.nova-micro-v1:0` or `us.anthropic.claude-3-5-haiku-20241022-v1:0`
+- `ChatModelId` (tool-use Q&A): `us.amazon.nova-lite-v1:0` or `us.anthropic.claude-3-5-haiku-20241022-v1:0`
+
+### Cost Notes
+- **Analytics Dashboard, GST Summary & Insights Engine:** **0 Bedrock calls** (100% deterministic Python).
+- **Known-Vendor Categorisation (`RULE`):** **0 Bedrock calls**.
+- **Chat Agent:** Bounded to `temperature=0`, `max_tokens=1024`, max `6` tool calls/message, max `1000` rows/call, and `MaxChatMessagesPerUserPerDay=50`.
+
+---
+
+## LLM Provider Abstraction (Bedrock Default + Temporary Gemini Fallback)
+
+`backend/layers/common/python/llm_provider.py` provides one unified interface across `extract_bedrock_vision`, `categorize_agent`, and `chat_agent`, controlled by the SAM parameter `LlmProvider` (`bedrock` default or `gemini`):
+
+> **IMPORTANT:** Gemini mode is intended **strictly for development and testing with synthetic data only** (while AWS Bedrock account verification is pending). Do not send real customer or PII receipts outside your AWS account.
+
+### 1. SSM Parameter Store SecureString (`/receipt-agent/dev/gemini-api-key`)
+
+The Gemini Lambdas read the API key at cold start from the SSM `SecureString` parameter named by `GeminiApiKeyParamName` (default `/receipt-agent/dev/gemini-api-key` in `us-east-1`, cached in memory — never stored in env vars or logs).
+
+*(Only `ssm:GetParameter` on that single parameter ARN is granted to the 3 LLM Lambdas; `kms:Decrypt` is only added if you supply `GeminiApiKeyKmsKeyArn`.)*
+
+### 2. Deploy with `LlmProvider=gemini`
+
+```powershell
+sam deploy `
+  --stack-name receipt-agent-dev `
+  --region us-east-1 `
+  --profile receipt-dev `
+  --capabilities CAPABILITY_NAMED_IAM `
+  --resolve-s3 `
+  --parameter-overrides "Environment=dev FrontendOrigin=http://localhost:5173 LlmProvider=gemini GeminiModelId=gemini-3.5-flash-lite GeminiApiKeyParamName=/receipt-agent/dev/gemini-api-key"
+```
+
+### 3. Switch Back to Bedrock (Default) with One Parameter
+
+Once Bedrock access is unblocked, deploy with `LlmProvider=bedrock` (keeping existing stack parameters or setting your approved Bedrock model IDs):
+
+```powershell
+sam deploy `
+  --stack-name receipt-agent-dev `
+  --region us-east-1 `
+  --profile receipt-dev `
+  --capabilities CAPABILITY_NAMED_IAM `
+  --resolve-s3 `
+  --parameter-overrides "LlmProvider=bedrock"
+```
+
+---
+
+## Windows Packaging & Build Instructions (IMPORTANT)
+
+All Lambda functions target `Architectures: [x86_64]` and `Runtime: python3.12`. Because `strands-agents` (`pydantic_core`, `rpds`, `cryptography`) and `pillow` ship compiled native extensions, **never package Windows `.pyd` files for Lambda**. In addition, `mcp` (a dependency of `strands-agents`) declares `pywin32; sys_platform == "win32"`, which causes `sam build` on Windows to fail if `strands-agents` is resolved inside a function's `requirements.txt`.
+
+**Recommended on Windows (no Docker required):**
+```powershell
+.\scripts\build.ps1
+```
+*(In Git Bash / WSL / macOS / Linux, run `./scripts/build.sh` instead.)*
+
+**Alternative with Docker Desktop running:**
+```powershell
+sam validate --lint
+sam build --use-container
+```
+
+---
+
+## Deploy & Start Commands
+
+```powershell
+sam deploy `
+  --stack-name receipt-agent-dev `
+  --region us-east-1 `
+  --profile receipt-dev `
+  --capabilities CAPABILITY_NAMED_IAM `
+  --resolve-s3 `
+  --parameter-overrides "Environment=dev FrontendOrigin=http://localhost:5173 BedrockModelId=<VISION_MODEL_ID> CategorizerModelId=<CATEGORIZER_MODEL_ID> ChatModelId=<CHAT_MODEL_ID> ConfidenceThreshold=80 MaxFallbackPerUserPerDay=20 MaxAgentCategorisationsPerUserPerDay=100 MaxChatMessagesPerUserPerDay=50 VendorFuzzyCutoff=0.92 SpendSpikeMinAmount=2000 NewVendorLargeThreshold=5000"
+```
+
+Frontend:
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+---
+
+## Demo Data Seeding, Deletion & Chat Evaluation
+
+Find your Cognito `sub` (UUID):
+```powershell
+aws cognito-idp list-users `
+  --user-pool-id <YOUR_USER_POOL_ID> `
+  --profile receipt-dev `
+  --region us-east-1 `
+  --query "Users[].{Username:Username,Sub:Attributes[?Name=='sub'].Value|[0],Email:Attributes[?Name=='email'].Value|[0]}"
+```
+
+Seed 6 months of synthetic Indian expenses (`isDemo=true`; requires `--confirm`):
+```powershell
+.\.venv\Scripts\python.exe scripts\seed_demo_data.py --user-id <COGNITO_SUB> --months 6 --profile receipt-dev --region us-east-1 --confirm
+```
+
+Delete only `isDemo=true` items for that user:
+```powershell
+.\.venv\Scripts\python.exe scripts\delete_demo_data.py --user-id <COGNITO_SUB> --profile receipt-dev --region us-east-1
+```
+
+Evaluate Categorisation Agent (`--provider bedrock|gemini`):
+```powershell
+.\.venv\Scripts\python.exe scripts\eval_categorisation.py --provider gemini --model-id gemini-3.5-flash-lite --profile receipt-dev --region us-east-1
+```
+
+Evaluate Chat Agent numbers against deterministic ground truth (20 questions, excluded from `pytest`):
+```powershell
+.\.venv\Scripts\python.exe scripts\eval_chat.py --model-id us.amazon.nova-lite-v1:0 --profile receipt-dev --region us-east-1
+```
+
+---
+
+## Troubleshooting
+
+- **`CHAT_TIMEOUT` (504) on `/chat`:** Narrow the question period (e.g., `"this month"` or `"last quarter"`). The Lambda enforces a `21s` internal agent budget under its `25s` timeout so API Gateway HTTP API (`30s` max) returns a clean JSON message.
+- **`BEDROCK_UNAVAILABLE` (503) on `/chat`:** Ensure `ChatModelId` is set to an approved model/inference profile in `us-east-1`, Bedrock model access is enabled, and cross-region inference destination ARNs are permitted.
+- **Dashboard looks empty right after seeding or upload:** Check whether uploaded items are still in `NEEDS_REVIEW` (excluded by default, flagged in the top banner — toggle **Include NEEDS_REVIEW** or confirm them in Review Queue), and ensure dates fall within the selected preset (`This Month`, `Last Month`, or `This FY`).
+- **`ByDate` GSI backfilling right after deploy:** Queries automatically fall back to paginated base-table filtering while DynamoDB finishes backfilling `ByDate`.
+
+---
+
+## Feature 1: GST Tax Breakup Extraction, Validation, Backfill & Accounting Exports
+
+### 1. What Is Extracted & What Is Never Guessed
+- **Breakup sources (in priority order):**
+  1. `TEXTRACT_FIELD`: Textract `SummaryFields` matching `CGST`, `SGST`, `UTGST` (mapped into `sgst`), `IGST`, `CESS` (with optional printed rates such as `CGST @ 9%`, `SGST 2.5%`) and printed `Taxable Value`.
+  2. `OCR_LINES`: Fallback to `ExpenseDocuments[].Blocks` `LINE` blocks when `SummaryFields` yield no breakup, using regexes tolerant of OCR spacing/dots (`C.G.S.T`), `Rs.`/`₹`/`INR`, and Indian lakh grouping (`1,00,000.50`).
+  3. `NONE`: Otherwise components remain `null` (`""` blank in UI & exports — **never zero** unless explicitly printed as `0.00`).
+- **Taxable value (`taxableValue`):** Printed taxable value if present -> else printed `subtotal` -> else `total - totalTax` (`taxableValueDerived=true`) **only** when breakup components exist and are internally consistent. Otherwise `null`.
+- **No guessing:** Unprinted/unparseable rates or components stay `null`. Validation never asserts HSN codes or fixed GST slab schedules; it checks arithmetic consistency (`CGST_SGST_MISMATCH`, `IGST_WITH_CGST_SGST`, `TAX_COMPONENT_SUM_MISMATCH`, `TAX_RATE_INCONSISTENT`, `MISSING_TAX_BREAKUP`).
+
+### 2. Accounting Exports (`GET /exports/preview`, `GET /exports`)
+- **Formats:**
+  - **Excel (`.xlsx` via `openpyxl`):** 6 sheets — `Summary` (with `=SUM`/`=COUNTA` formulas), `Expenses`, `GST register` (blank cells for unknown values, `=SUM` totals rows, Flags column), `LineItems`, `CategorySummary` (with `=SUMIFS`/`=COUNTIFS` formulas), and `Needs attention`. Untrusted text cells are stored explicitly as string (`data_type = "s"`) so spreadsheet formulas like `=HYPERLINK(...)` never execute. Distinct currencies are separated and never summed together.
+  - **CSV (`.csv`):** UTF-8 with BOM (`\ufeff`), ISO dates, plain 2-decimal amounts (negative numbers kept valid without quoting), and leading single-quote escaping ONLY on text cells starting with `=`, `+`, `-`, `@`, tab, or CR.
+- **Disclaimer:** `"Prepared from extracted data for your accountant. Not a GST return. Verify before filing."`
+- **Limits & Retention:**
+  - Max **5,000 expenses** per export (`400 EXPORT_LIMIT_EXCEEDED` if exceeded — narrow the date range).
+  - Presigned S3 download URLs expire after **15 minutes (`900s`)**.
+  - Generated objects under `exports/` are automatically expired by S3 lifecycle after **1 day**.
+
+### 3. Local Backfill Script (Dry Run by Default)
+Re-parse archived S3 Textract JSON (`processed/{userId}/{receiptId}/textract.json`) without making any Textract or LLM calls, preserving all user-edited fields recorded in `editHistory`:
+```powershell
+.\.venv\Scripts\python.exe scripts\backfill_tax_breakup.py --user-id <COGNITO_SUB> --profile receipt-dev --region us-east-1
+```
+Pass `--apply` only after reviewing the dry-run summary to write updates to DynamoDB.

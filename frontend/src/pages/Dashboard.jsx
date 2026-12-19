@@ -1,0 +1,364 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { getAnalyticsSummary } from "../api/client";
+import AccessibleChart from "../components/AccessibleChart";
+
+function istTodayParts() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+  };
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function daysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function getPresetDates(preset) {
+  const { year, month } = istTodayParts();
+  if (preset === "last_month") {
+    const prevMonth = month === 1 ? 12 : month - 1;
+    const prevYear = month === 1 ? year - 1 : year;
+    return {
+      from: `${prevYear}-${pad2(prevMonth)}-01`,
+      to: `${prevYear}-${pad2(prevMonth)}-${pad2(daysInMonth(prevYear, prevMonth))}`,
+    };
+  }
+  if (preset === "this_fy") {
+    const fyStart = month >= 4 ? year : year - 1;
+    return {
+      from: `${fyStart}-04-01`,
+      to: `${fyStart + 1}-03-31`,
+    };
+  }
+  return {
+    from: `${year}-${pad2(month)}-01`,
+    to: `${year}-${pad2(month)}-${pad2(daysInMonth(year, month))}`,
+  };
+}
+
+function formatDeltaText(summaryCurrency) {
+  const prev = Number(summaryCurrency.previousTotalSpend || 0);
+  const diff = Number(summaryCurrency.changeAmount || 0);
+  const cur = summaryCurrency.currency;
+  if (prev === 0 && Number(summaryCurrency.totalSpend || 0) === 0) {
+    return "No spend in current or previous period";
+  }
+  if (prev === 0) {
+    return `No prior period spend (+${cur} ${summaryCurrency.changeAmount})`;
+  }
+  const direction = diff > 0 ? "Up" : diff < 0 ? "Down" : "Unchanged";
+  const pct = summaryCurrency.changePercent ? ` (${summaryCurrency.changePercent}%)` : "";
+  return `${direction} ${cur} ${summaryCurrency.changeAmount}${pct} vs previous period`;
+}
+
+export default function Dashboard({
+  onFilterExpenses,
+  onOpenReviewQueue,
+  onOpenGstReport,
+}) {
+  const initialRange = useMemo(() => getPresetDates("this_month"), []);
+  const [preset, setPreset] = useState("this_month");
+  const [fromDate, setFromDate] = useState(initialRange.from);
+  const [toDate, setToDate] = useState(initialRange.to);
+  const [includeUnreviewed, setIncludeUnreviewed] = useState(false);
+  const [summary, setSummary] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const loadSummary = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const data = await getAnalyticsSummary({
+        from: fromDate,
+        to: toDate,
+        includeUnreviewed,
+      });
+      setSummary(data);
+    } catch (err) {
+      setError(err.message || "Failed to load analytics summary.");
+    } finally {
+      setLoading(false);
+    }
+  }, [fromDate, toDate, includeUnreviewed]);
+
+  useEffect(() => {
+    loadSummary();
+  }, [loadSummary]);
+
+  function handlePresetChange(nextPreset) {
+    setPreset(nextPreset);
+    if (nextPreset !== "custom") {
+      const range = getPresetDates(nextPreset);
+      setFromDate(range.from);
+      setToDate(range.to);
+    }
+  }
+
+  const currencies = summary?.currencies || [];
+  const primaryCurrency = currencies[0]?.currency || "INR";
+
+  const categoryByCurrency = useMemo(() => {
+    const map = new Map();
+    for (const row of summary?.byCategory || []) {
+      if (!map.has(row.currency)) map.set(row.currency, []);
+      map.get(row.currency).push(row);
+    }
+    return Array.from(map.entries());
+  }, [summary?.byCategory]);
+
+  const monthlyByCurrency = useMemo(() => {
+    const map = new Map();
+    for (const row of summary?.byMonth || []) {
+      if (!map.has(row.currency)) map.set(row.currency, []);
+      map.get(row.currency).push(row);
+    }
+    return Array.from(map.entries());
+  }, [summary?.byMonth]);
+
+  const topVendorsByCurrency = useMemo(() => {
+    const map = new Map();
+    for (const row of summary?.topVendors || []) {
+      if (!map.has(row.currency)) map.set(row.currency, []);
+      map.get(row.currency).push(row);
+    }
+    return Array.from(map.entries());
+  }, [summary?.topVendors]);
+
+  return (
+    <section className="card">
+      <div className="section-header">
+        <div>
+          <h2>Spend Dashboard</h2>
+          <p className="muted">
+            Deterministic spend analytics grouped by currency (Asia/Kolkata dates).
+          </p>
+        </div>
+
+        <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center" }}>
+          <label htmlFor="dash-preset" className="sr-only">
+            Date range preset
+          </label>
+          <select
+            id="dash-preset"
+            className="select-input"
+            value={preset}
+            onChange={(e) => handlePresetChange(e.target.value)}
+          >
+            <option value="this_month">This Month</option>
+            <option value="last_month">Last Month</option>
+            <option value="this_fy">This FY (Apr-Mar)</option>
+            <option value="custom">Custom Range</option>
+          </select>
+
+          <label htmlFor="dash-from" className="muted" style={{ margin: 0 }}>
+            From
+          </label>
+          <input
+            id="dash-from"
+            type="date"
+            className="select-input"
+            value={fromDate}
+            onChange={(e) => {
+              setPreset("custom");
+              setFromDate(e.target.value);
+            }}
+          />
+
+          <label htmlFor="dash-to" className="muted" style={{ margin: 0 }}>
+            To
+          </label>
+          <input
+            id="dash-to"
+            type="date"
+            className="select-input"
+            value={toDate}
+            onChange={(e) => {
+              setPreset("custom");
+              setToDate(e.target.value);
+            }}
+          />
+
+          <label className="checkbox-inline">
+            <input
+              type="checkbox"
+              checked={includeUnreviewed}
+              onChange={(e) => setIncludeUnreviewed(e.target.checked)}
+            />
+            <span>Include NEEDS_REVIEW</span>
+          </label>
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={loadSummary}
+            disabled={loading}
+          >
+            {loading ? "Loading..." : "Refresh"}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="alert alert-error" role="alert">
+          {error}
+        </div>
+      )}
+
+      {summary?.excludedNeedsReviewCount > 0 && (
+        <div className="alert alert-warning banner-row" role="status">
+          <span>
+            <strong>Review Notice:</strong> {summary.reviewNotice}.
+          </span>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenReviewQueue}>
+            Open Review Queue
+          </button>
+        </div>
+      )}
+
+      {loading && !summary ? (
+        <p className="muted">Loading dashboard metrics...</p>
+      ) : !summary ? (
+        <p className="muted">No analytics data available.</p>
+      ) : (
+        <>
+          {currencies.map((curStats) => (
+            <div key={curStats.currency} style={{ marginBottom: "1.25rem" }}>
+              {currencies.length > 1 && (
+                <h3 style={{ marginBottom: "0.5rem" }}>Currency: {curStats.currency}</h3>
+              )}
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <div className="kpi-label">Total Spend ({curStats.currency})</div>
+                  <div className="kpi-value">
+                    {curStats.currency} {curStats.totalSpend}
+                  </div>
+                  <div className="kpi-sub">{formatDeltaText(curStats)}</div>
+                </div>
+
+                <div className="kpi-card">
+                  <div className="kpi-label">Receipts Included</div>
+                  <div className="kpi-value">{curStats.expenseCount}</div>
+                  <div className="kpi-sub">
+                    Prev period: {curStats.previousExpenseCount}
+                  </div>
+                </div>
+
+                <div className="kpi-card">
+                  <div className="kpi-label">Average Bill</div>
+                  <div className="kpi-value">
+                    {curStats.currency} {curStats.averageBill}
+                  </div>
+                  <div className="kpi-sub">
+                    Uncategorised in period: {summary.uncategorisedCount}
+                  </div>
+                </div>
+
+                <div className="kpi-card">
+                  <div className="kpi-label">Needs Review Backlog</div>
+                  <div className="kpi-value">{summary.reviewBacklogCount}</div>
+                  <div className="kpi-sub">
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={onOpenReviewQueue}
+                    >
+                      Go to Review Queue &rarr;
+                    </button>
+                  </div>
+                </div>
+
+                <div className="kpi-card">
+                  <div className="kpi-label">Extracted Tax / GST ({curStats.currency})</div>
+                  <div className="kpi-value">
+                    {curStats.currency} {curStats.totalTax}
+                  </div>
+                  <div className="kpi-sub">
+                    <button type="button" className="link-btn" onClick={onOpenGstReport}>
+                      Open GST Report &rarr;
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ))}
+
+          {summary.expenseCount === 0 ? (
+            <div className="alert alert-info">
+              No VALIDATED or CONFIRMED expenses matched {summary.period.from} to{" "}
+              {summary.period.to}.
+            </div>
+          ) : (
+            <div className="charts-grid">
+              {(categoryByCurrency.length > 0 ? categoryByCurrency : [[primaryCurrency, []]]).map(
+                ([cur, rows]) => (
+                  <AccessibleChart
+                    key={`cat-${cur}`}
+                    title={`Spend by Category (${cur}) — click bar to view expenses`}
+                    type="bar"
+                    data={rows}
+                    labelKey="category"
+                    valueKey="totalSpend"
+                    currency={cur}
+                    valueLabel="Spend"
+                    onItemClick={(catLabel) =>
+                      onFilterExpenses({
+                        category:
+                          catLabel === "Uncategorised" ? "__UNCATEGORISED__" : catLabel,
+                      })
+                    }
+                  />
+                )
+              )}
+
+              {(monthlyByCurrency.length > 0 ? monthlyByCurrency : [[primaryCurrency, []]]).map(
+                ([cur, rows]) => (
+                  <AccessibleChart
+                    key={`month-${cur}`}
+                    title={`Monthly Spend Trend (${cur})`}
+                    type="line"
+                    data={rows}
+                    labelKey="month"
+                    valueKey="totalSpend"
+                    currency={cur}
+                    valueLabel="Monthly Spend"
+                  />
+                )
+              )}
+
+              {(topVendorsByCurrency.length > 0 ? topVendorsByCurrency : [[primaryCurrency, []]]).map(
+                ([cur, rows]) => (
+                  <AccessibleChart
+                    key={`vendor-${cur}`}
+                    title={`Top 10 Vendors (${cur}) — click bar to filter`}
+                    type="bar"
+                    data={rows}
+                    labelKey="vendorName"
+                    valueKey="totalSpend"
+                    currency={cur}
+                    valueLabel="Vendor Spend"
+                    onItemClick={(_name, row) =>
+                      onFilterExpenses({ vendor: row.vendorName || row.vendorKey })
+                    }
+                  />
+                )
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
