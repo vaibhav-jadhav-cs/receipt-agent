@@ -66,7 +66,7 @@ export default function AccessibleChart({
             <thead>
               <tr>
                 <th>Item</th>
-                <th>
+                <th className="num">
                   {valueLabel} ({currency})
                 </th>
                 {typeof onItemClick === "function" && <th>Action</th>}
@@ -76,7 +76,7 @@ export default function AccessibleChart({
               {chartRows.map((row, idx) => (
                 <tr key={`${row._label}-${idx}`}>
                   <td>{row._label}</td>
-                  <td>
+                  <td className="num">
                     {currency} {row._rawValue}
                   </td>
                   {typeof onItemClick === "function" && (
@@ -104,21 +104,21 @@ export default function AccessibleChart({
           <ResponsiveContainer width="100%" height={260}>
             {type === "line" ? (
               <LineChart data={chartRows} margin={{ top: 10, right: 16, left: 8, bottom: 20 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" />
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
                 <XAxis dataKey="_label" tick={{ fontSize: 12 }} />
                 <YAxis tick={{ fontSize: 12 }} />
                 <Tooltip formatter={(val) => [`${currency} ${Number(val).toFixed(2)}`, valueLabel]} />
                 <Line
                   type="monotone"
                   dataKey="_numericValue"
-                  stroke="#2563eb"
+                  stroke="var(--chart-1)"
                   strokeWidth={2.5}
                   dot={{ r: 4 }}
                 />
               </LineChart>
             ) : (
               <BarChart data={chartRows} margin={{ top: 10, right: 16, left: 8, bottom: 32 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" />
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
                 <XAxis
                   dataKey="_label"
                   tick={{ fontSize: 11 }}
@@ -130,8 +130,8 @@ export default function AccessibleChart({
                 <Tooltip formatter={(val) => [`${currency} ${Number(val).toFixed(2)}`, valueLabel]} />
                 <Bar
                   dataKey="_numericValue"
-                  fill="#2563eb"
-                  radius={[4, 4, 0, 0]}
+                  fill="var(--chart-1)"
+                  radius={[6, 6, 0, 0]}
                   cursor={typeof onItemClick === "function" ? "pointer" : "default"}
                   onClick={(barData) => handleBarClick(barData?.payload || barData)}
                 />

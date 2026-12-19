@@ -603,20 +603,13 @@ export default function Settings({ onAccountDeleted }) {
             )}
           </div>
 
-          <div
-            className="card"
-            style={{
-              borderColor: "#dc2626",
-              background: "#fef2f2",
-              marginBottom: 0,
-            }}
-          >
-            <h3 style={{ marginTop: 0, color: "#991b1b" }}>Danger Zone — Delete my data</h3>
-            <p style={{ color: "#7f1d1d" }}>
+          <div className="danger-zone">
+            <h3 style={{ marginTop: 0, color: "var(--danger)" }}>Danger Zone — Delete my data</h3>
+            <p style={{ color: "var(--danger)" }}>
               <strong>This action is permanent and cannot be undone.</strong> Once started, all write
               actions and new uploads are blocked while your data is wiped and verified across two passes.
             </p>
-            <ul style={{ color: "#7f1d1d", fontSize: "0.9rem", paddingLeft: "1.25rem" }}>
+            <ul style={{ color: "var(--danger)", fontSize: "0.9rem", paddingLeft: "1.25rem" }}>
               <li>All uploaded receipt files, enhanced warranty proofs, processed JSONs, and exports in S3</li>
               <li>All expenses, GST records, receipts, line items, and drafts</li>
               <li>All categories, learned rules, budgets, subscriptions, warranties, price items, and chat sessions</li>

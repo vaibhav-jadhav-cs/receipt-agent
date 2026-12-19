@@ -100,7 +100,7 @@ export default function UploadDropzone({ onFilesSelected, onFileSelected, disabl
       <div className="button-row" style={{ marginTop: "0.75rem" }}>
         <button
           type="button"
-          className="btn btn-secondary btn-sm"
+          className="btn btn-secondary"
           disabled={disabled}
           onClick={() => cameraRef.current?.click()}
         >

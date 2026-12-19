@@ -284,7 +284,7 @@ export default function Dashboard({
       )}
 
       {summary?.excludedNeedsReviewCount > 0 && (
-        <div className="alert alert-warning banner-row" role="status">
+        <div className="alert alert-info banner-row" role="status">
           <span>
             <strong>Review Notice:</strong> {summary.reviewNotice}.
           </span>
@@ -315,7 +315,7 @@ export default function Dashboard({
                     {Number(curStats.creditNotesTotal || 0) > 0
                       ? `Gross ${curStats.currency} ${curStats.grossSpend} − Credits ${curStats.currency} ${curStats.creditNotesTotal} · `
                       : ""}
-                    {formatDeltaText(curStats)}
+                    <span className="delta-chip">{formatDeltaText(curStats)}</span>
                   </div>
                 </div>
 

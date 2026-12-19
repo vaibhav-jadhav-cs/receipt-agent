@@ -432,7 +432,7 @@ export default function SpeakToFix({
           </span>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="btn btn-ghost btn-sm"
             disabled={undoing}
             onClick={handleUndo}
           >
