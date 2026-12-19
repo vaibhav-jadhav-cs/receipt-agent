@@ -29,7 +29,9 @@ async function apiFetch(path, options = {}) {
     const err = new Error(data?.error?.message || `Request failed (${response.status})`);
     err.status = response.status;
     err.code = data?.error?.code || data?.code;
+    err.retryable = Boolean(data?.error?.retryable);
     err.existingReceiptId = data?.existingReceiptId;
+    err.duplicateExpenseIds = data?.error?.duplicateExpenseIds || [];
     const retryRaw = Number(response.headers?.get?.("Retry-After") || 0);
     err.retryAfterSeconds = Number.isFinite(retryRaw) && retryRaw > 0 ? retryRaw : null;
     throw err;
@@ -395,6 +397,35 @@ export async function getMonthlyReport(month) {
 export async function sendMonthlyReportNow(month) {
   const qs = month ? `?month=${encodeURIComponent(month)}` : "";
   return apiFetch(`/reports/monthly/send${qs}`, { method: "POST" });
+}
+
+export async function checkChatHealth({ ping = false } = {}) {
+  const qs = ping ? "?ping=true" : "";
+  return apiFetch(`/chat/health${qs}`, { method: "GET" });
+}
+
+export async function listDrafts() {
+  return apiFetch("/drafts", { method: "GET" });
+}
+
+export async function updateDraft(draftId, fields) {
+  return apiFetch(`/drafts/${encodeURIComponent(draftId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(fields),
+  });
+}
+
+export async function discardDraft(draftId) {
+  return apiFetch(`/drafts/${encodeURIComponent(draftId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function confirmDraft(draftId, { acknowledgeDuplicate = false } = {}) {
+  return apiFetch(`/drafts/${encodeURIComponent(draftId)}/confirm`, {
+    method: "POST",
+    body: JSON.stringify(acknowledgeDuplicate ? { acknowledgeDuplicate: true } : {}),
+  });
 }
 
 export function uploadFileToS3(uploadUrl, file, onProgress, { signal, contentType } = {}) {

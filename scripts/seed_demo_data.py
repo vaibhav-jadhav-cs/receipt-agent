@@ -274,7 +274,167 @@ def build_synthetic_demo_expenses(user_id: str, months: int = 6, ref_date: date 
         status="NEEDS_REVIEW",
     )
 
+    # 8. Planted overdue PENDING refund for Refund Tracker & chat get_pending_refunds
+    refund_slug = f"{today.strftime('%Y%m')}-flipkart-refund"
+    items.append(
+        sanitize_for_dynamodb(
+            {
+                "userId": user_id,
+                "expenseId": f"demo-{refund_slug}",
+                "receiptId": f"demo-{refund_slug}",
+                "vendorName": "Flipkart Internet Pvt Ltd",
+                "vendorKey": "flipkart internet",
+                "invoiceDate": (today - timedelta(days=18)).isoformat(),
+                "currency": "INR",
+                "subtotal": Decimal("1100.85"),
+                "tax": Decimal("198.15"),
+                "total": Decimal("1299.00"),
+                "gstin": "29AAACF8974M1Z1",
+                "category": "Shopping",
+                "categorySource": "RULE",
+                "categoryConfidence": Decimal("1.0"),
+                "categoryRationale": "Synthetic demo shopping expense with overdue pending refund.",
+                "status": "CONFIRMED",
+                "needsReview": False,
+                "documentType": "INVOICE",
+                "paymentMethod": "CARD",
+                "refundStatus": "PENDING",
+                "pendingRefundAmount": Decimal("1299.00"),
+                "refundedAmount": Decimal("0.00"),
+                "refundExpectedBy": (today - timedelta(days=4)).isoformat(),
+                "issues": [],
+                "lineItems": [],
+                "source": "demo_seed",
+                "isDemo": True,
+                "version": 1,
+                "editHistory": [],
+                "createdAt": now_iso,
+                "updatedAt": now_iso,
+            }
+        )
+    )
+
     return items
+
+
+def build_synthetic_demo_budgets(user_id: str) -> list[dict[str, Any]]:
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return [
+        {
+            "userId": user_id,
+            "budgetKey": "Travel",
+            "monthlyLimit": Decimal("10000.00"),
+            "currency": "INR",
+            "alertAtPercent": 80,
+            "isDemo": True,
+            "createdAt": now,
+            "updatedAt": now,
+        },
+        {
+            "userId": user_id,
+            "budgetKey": "Food & Dining",
+            "monthlyLimit": Decimal("4000.00"),
+            "currency": "INR",
+            "alertAtPercent": 80,
+            "isDemo": True,
+            "createdAt": now,
+            "updatedAt": now,
+        },
+        {
+            "userId": user_id,
+            "budgetKey": "__TOTAL__",
+            "monthlyLimit": Decimal("50000.00"),
+            "currency": "INR",
+            "alertAtPercent": 80,
+            "isDemo": True,
+            "createdAt": now,
+            "updatedAt": now,
+        },
+    ]
+
+
+def build_synthetic_demo_warranties(user_id: str) -> list[dict[str, Any]]:
+    today = ist_today()
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return [
+        {
+            "userId": user_id,
+            "warrantyId": "demo-warranty-croma-headset",
+            "expenseId": f"demo-{today.strftime('%Y%m')}-new-vendor-croma",
+            "receiptId": f"demo-{today.strftime('%Y%m')}-new-vendor-croma",
+            "itemDescription": "Sony Noise Cancelling Headphones",
+            "purchaseDate": (today - timedelta(days=353)).isoformat(),
+            "vendorName": "Croma Infiniti Retail Ltd",
+            "amount": Decimal("18500.00"),
+            "warrantyMonths": 12,
+            "warrantySource": "PRINTED",
+            "printedSnippet": "1 Year Manufacturer Warranty",
+            "expiresOn": (today + timedelta(days=12)).isoformat(),
+            "status": "ACTIVE",
+            "isDemo": True,
+            "version": 1,
+            "createdAt": now,
+            "updatedAt": now,
+        },
+    ]
+
+
+def build_synthetic_demo_prices(user_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    today = ist_today()
+    prev_d = (today - timedelta(days=20)).isoformat()
+    curr_d = (today - timedelta(days=2)).isoformat()
+    items = [
+        {
+            "userId": user_id,
+            "itemKey": "amul_taaza_milk_500ml",
+            "displayName": "Amul Taaza Toned Milk 500ml",
+            "sizeValue": Decimal("500"),
+            "sizeUnit": "ml",
+            "baseUnitLabel": "per 100 ml",
+            "lastUnitPrice": Decimal("6.40"),
+            "lastDate": curr_d,
+            "lastVendorKey": "swiggy instamart",
+            "observationCount": 2,
+            "ignored": False,
+            "isDemo": True,
+            "version": 1,
+        }
+    ]
+    observations = [
+        {
+            "userId": user_id,
+            "obsKey": f"amul_taaza_milk_500ml#{prev_d}#demo-p1#0",
+            "itemKey": "amul_taaza_milk_500ml",
+            "vendorKey": "swiggy instamart",
+            "expenseId": "demo-p1",
+            "quantity": Decimal("1"),
+            "unitPrice": Decimal("27.00"),
+            "unitPricePerBase": Decimal("5.40"),
+            "linePrice": Decimal("27.00"),
+            "currency": "INR",
+            "date": prev_d,
+            "sizeUnit": "ml",
+            "baseUnitLabel": "per 100 ml",
+            "isDemo": True,
+        },
+        {
+            "userId": user_id,
+            "obsKey": f"amul_taaza_milk_500ml#{curr_d}#demo-p2#0",
+            "itemKey": "amul_taaza_milk_500ml",
+            "vendorKey": "swiggy instamart",
+            "expenseId": "demo-p2",
+            "quantity": Decimal("1"),
+            "unitPrice": Decimal("32.00"),
+            "unitPricePerBase": Decimal("6.40"),
+            "linePrice": Decimal("32.00"),
+            "currency": "INR",
+            "date": curr_d,
+            "sizeUnit": "ml",
+            "baseUnitLabel": "per 100 ml",
+            "isDemo": True,
+        },
+    ]
+    return items, observations
 
 
 def main() -> int:
@@ -301,10 +461,37 @@ def main() -> int:
     table_name = _resolve_expenses_table(session, args.stack_name, args.table_name)
     items = build_synthetic_demo_expenses(args.user_id, months=max(3, args.months))
 
-    table = session.resource("dynamodb").Table(table_name)
+    ddb = session.resource("dynamodb")
+    table = ddb.Table(table_name)
     with table.batch_writer() as batch:
         for item in items:
             batch.put_item(Item=item)
+
+    # Seed supporting demo Budgets, WarrantyItems, and PriceMemory rows if stack outputs exist
+    try:
+        cfn = session.client("cloudformation")
+        outputs = {
+            o["OutputKey"]: o["OutputValue"]
+            for o in cfn.describe_stacks(StackName=args.stack_name)["Stacks"][0].get("Outputs", [])
+        }
+        if outputs.get("BudgetsTableName"):
+            with ddb.Table(outputs["BudgetsTableName"]).batch_writer() as b_batch:
+                for b in build_synthetic_demo_budgets(args.user_id):
+                    b_batch.put_item(Item=b)
+        if outputs.get("WarrantyItemsTableName"):
+            with ddb.Table(outputs["WarrantyItemsTableName"]).batch_writer() as w_batch:
+                for w in build_synthetic_demo_warranties(args.user_id):
+                    w_batch.put_item(Item=w)
+        if outputs.get("PriceItemsTableName") and outputs.get("PriceObservationsTableName"):
+            p_items, p_obs = build_synthetic_demo_prices(args.user_id)
+            with ddb.Table(outputs["PriceItemsTableName"]).batch_writer() as pi_batch:
+                for pi in p_items:
+                    pi_batch.put_item(Item=pi)
+            with ddb.Table(outputs["PriceObservationsTableName"]).batch_writer() as po_batch:
+                for po in p_obs:
+                    po_batch.put_item(Item=po)
+    except Exception:
+        pass
 
     total_included = sum(
         (Decimal(str(i["total"])) for i in items if i["status"] in ("VALIDATED", "CONFIRMED")),

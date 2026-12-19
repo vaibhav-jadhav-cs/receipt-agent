@@ -340,4 +340,39 @@ Add `--apply` only after inspecting the dry-run summary. USER-edited fields are 
 - **Amazon SES setup:** Verify your sender email identity (and recipient email addresses while in SES Sandbox) in Amazon SES (`us-east-1`), then pass `SenderEmail=<verified-sender>` when deploying. Leaving `SenderEmail` empty disables email while keeping in-app insights and Reports active.
 - **Added SAM parameters:** `PriceLlmEnabled` (`"false"`), `PriceLlmPerUserPerDay` (`50`), `PriceIncreasePercent` (`"5"`), `PriceIncreaseMinInr` (`"1.00"`), `FrontendBaseUrl` (`"http://localhost:5173"`), `AlertPriceIncreaseMinInr` (`"10.00"`).
 
+---
+
+## Feature 8: Batch Upload Experience & Optional Preprocessing
+
+### 1. Client Queue, Compression & Hashing
+- **Upload Queue (`uploadQueue.js`):** Up to `20` files per batch (`concurrency=3`), explicit per-file state machine (`QUEUED -> COMPRESSING -> HASHING -> REQUESTING_URL -> UPLOADING -> UPLOADED -> PROCESSING -> DONE/FAILED/DUPLICATE/CANCELLED`), per-file retries (exponential backoff + jitter, max `3`), `AbortController` per-file/all cancellation, `beforeunload` warning while active, and `2s -> 10s` polling via `GET /receipts/status?ids=...`.
+- **Inputs & Orientation (`imageCompress.js`):** Drag & drop, multi-file picker, mobile **Take Photo** (`capture="environment"`), clipboard paste (`Ctrl+V`), per-item `90°` left/right rotation, EXIF-aware decoding, longest-side cap `2000 px`, JPEG `~0.85` encoding (skipping compression when `< 800 KB` and `<= 2000 px`, keeping smaller byte size), PDFs preserved untouched, and HEIC/HEIF conversion guidance.
+- **Duplicate Detection & Rate Guards:** Computes SHA-256 of the final uploaded bytes; `ReceiptHashesTable` enforces atomic duplicate rejection (`409 DUPLICATE_FILE` unless `force=true` / **Upload anyway**). Per-user minute presign rate limit (`PresignRatePerMinute`, default `30`) and daily upload cap (`MaxUploadsPerUserPerDay`, default `200`) return `429` with `Retry-After`.
+
+### 2. Optional Server Preprocessing (`Preprocess`)
+- Shared `image_enhance.py` (`ocr` and `archive` profiles) avoids duplicating Pillow enhancement logic between Warranty Vault and pipeline OCR preprocessing.
+- Controlled by `PreprocessMode` (`off` default | `on` | `auto`): writes `processed/{userId}/{receiptId}/preprocessed.jpg` when enabled/triggered without modifying `uploads/`. Errors catch cleanly and fall back to the original S3 object.
+- **Manual evaluation script (`scripts/eval_extraction.py`):** Compares Textract extraction with/without OCR preprocessing over `sample-data/` fixtures (`--confirm-cost` required; costs Textract API calls).
+
+---
+
+## Feature 9: Chat Reliability, Safe Expense Drafts & Expanded Tools
+
+### 1. Chat Reliability & Health Diagnostics
+- **`GET /chat/health`:** Reports provider configuration, SSM parameter readability (for Gemini without revealing secrets), `UsageCounters` reachability, and `ExpenseDrafts` table readiness. Optional `?ping=true` runs a minimal provider ping capped at `5/day/user`.
+- **Standardized Error Taxonomy (`retryable` aware):** Maps provider failures to `PROVIDER_UNAVAILABLE`, `PROVIDER_AUTH`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, `CONFIG_ERROR`, `TIMEOUT`, `DAILY_LIMIT`, and `INVALID_INPUT` with retry buttons in Chat UI.
+
+### 2. Safe 2-Step "Add Expense" Draft Flow (`ExpenseDrafts`)
+- **Code-level intent gate:** `propose_expense` is only registered on turns with explicit add/record/log expense intent (English, Hindi, Hinglish). Pure read queries and prompt injections inside read results never unlock drafts.
+- **Never directly saves to `Expenses`:** `ChatAgentFunction` has write permission only on `ExpenseDraftsTable` (`PutItem`, default TTL `DraftTtlHours=24`, max `10` open drafts/user, max `3` drafts/message). Missing `total` or `vendorName` returns a clarification prompt instead of guessing.
+- **Confirm Flow (`DraftsApiFunction`):**
+  - `GET /drafts`, `PATCH /drafts/{id}`, `DELETE /drafts/{id}`, `POST /drafts/{id}/confirm`.
+  - Confirm executes an atomic DynamoDB `TransactWriteItems` (`Put` into `ExpensesTable` keyed by `expenseId=draftId`, `Delete` draft), applies deterministic `Corrections` vendor rules when `category` is empty (no LLM call), checks `ByDupHash` (`409 DUPLICATE_SUSPECTED` unless `acknowledgeDuplicate=true`), and is idempotent on retries.
+
+### 3. Expanded Closure-Bound Chat Tools & Dictation
+- **New read-only tools (all closure-bound to caller `userId`):** `explain_expense`, `why_flagged`, `get_budget_status`, `get_pending_refunds`, `get_expiring_warranties`, `get_price_changes`, `list_drafts` — emitting structured `{type: "table"}` artifacts alongside bar/line charts.
+- **Browser Voice Input:** Chat reuses `voiceEdit.js` speech recognition (`en-IN` / `hi-IN`) into an editable message box prior to sending, with the same browser audio privacy notice.
+- **Added SAM parameters (Features 8 & 9):** `PreprocessMode` (`"off"`), `MaxUploadsPerUserPerDay` (`200`), `PresignRatePerMinute` (`30`), `DraftTtlHours` (`24`).
+
+
 

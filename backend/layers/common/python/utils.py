@@ -126,14 +126,18 @@ def json_response(status_code: int, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def error_response(status_code: int, code: str, message: str) -> dict[str, Any]:
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    retryable: bool | None = None,
+) -> dict[str, Any]:
     """Build a consistent JSON error response."""
-    return json_response(
-        status_code,
-        {
-            "error": {
-                "code": code,
-                "message": message,
-            }
-        },
-    )
+    err_obj: dict[str, Any] = {
+        "code": code,
+        "message": message,
+    }
+    if retryable is not None:
+        err_obj["retryable"] = bool(retryable)
+    return json_response(status_code, {"error": err_obj})

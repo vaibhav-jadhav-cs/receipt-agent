@@ -648,6 +648,24 @@ def increment_daily_upload_counter(
     )
 
 
+def increment_daily_health_ping_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically rate-limit /chat/health?ping=true calls (5 per day per user)."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"CHAT_PING#{utc_date_str}",
+        "chatPingCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
 _GSI_KEY_ATTRS = frozenset({"invoiceDate", "vendorKey", "dupHash"})
 
 
@@ -2412,3 +2430,190 @@ def update_receipt_preprocess_metadata(
         UpdateExpression="SET " + ", ".join(set_parts),
         ExpressionAttributeValues=values,
     )
+
+
+# ---------------------------------------------------------------------------
+# Feature 9: ExpenseDrafts persistence & transactional confirm helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_draft_alive(item: dict[str, Any] | None, now_epoch: int | None = None) -> bool:
+    if not item:
+        return False
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    ttl_val = item.get("ttl")
+    if ttl_val is not None:
+        try:
+            if int(ttl_val) <= now_ts:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def query_user_drafts(
+    table_name: str,
+    user_id: str,
+    *,
+    now_epoch: int | None = None,
+) -> list[dict[str, Any]]:
+    """Query caller's open drafts, filtering out expired items whose DynamoDB TTL deletion is delayed."""
+    table = get_dynamodb_resource().Table(table_name)
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("userId").eq(user_id)}
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    live = [serialize_dynamodb_item(it) for it in items if _is_draft_alive(it, now_ts)]
+    live.sort(key=lambda d: str(d.get("createdAt") or ""), reverse=True)
+    return live
+
+
+def get_expense_draft(
+    table_name: str,
+    user_id: str,
+    draft_id: str,
+    *,
+    now_epoch: int | None = None,
+) -> dict[str, Any] | None:
+    """Fetch an unexpired draft owned by `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    resp = table.get_item(Key={"userId": user_id, "draftId": draft_id})
+    item = resp.get("Item")
+    if not _is_draft_alive(item, now_epoch):
+        return None
+    return serialize_dynamodb_item(item)
+
+
+def put_expense_draft(
+    table_name: str,
+    draft_item: dict[str, Any],
+    *,
+    max_open_drafts: int = 10,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Persist a new ExpenseDraft if caller has fewer than `max_open_drafts` live drafts."""
+    user_id = str(draft_item["userId"])
+    existing = query_user_drafts(table_name, user_id, now_epoch=now_epoch)
+    if len(existing) >= max_open_drafts:
+        raise ValueError(
+            f"Maximum of {max_open_drafts} open drafts reached. Please confirm or discard older drafts first."
+        )
+    table = get_dynamodb_resource().Table(table_name)
+    sanitized = sanitize_for_dynamodb(draft_item)
+    table.put_item(
+        Item=sanitized,
+        ConditionExpression="attribute_not_exists(draftId)",
+    )
+    return serialize_dynamodb_item(sanitized)
+
+
+def update_expense_draft(
+    table_name: str,
+    user_id: str,
+    draft_id: str,
+    fields: dict[str, Any],
+    *,
+    now_iso: str,
+    now_epoch: int | None = None,
+) -> dict[str, Any] | None:
+    """Update fields on an existing unexpired draft owned by `user_id`."""
+    current = get_expense_draft(table_name, user_id, draft_id, now_epoch=now_epoch)
+    if not current:
+        return None
+    merged_fields = {**dict(current.get("fields") or {}), **fields}
+    sanitized_fields = sanitize_for_dynamodb(merged_fields)
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        resp = table.update_item(
+            Key={"userId": user_id, "draftId": draft_id},
+            UpdateExpression="SET #f = :f, updatedAt = :now",
+            ConditionExpression="attribute_exists(draftId) AND #ttl > :now_ts",
+            ExpressionAttributeNames={"#ttl": "ttl", "#f": "fields"},
+            ExpressionAttributeValues={
+                ":f": sanitized_fields,
+                ":now": now_iso,
+                ":now_ts": now_ts,
+            },
+            ReturnValues="ALL_NEW",
+        )
+        return serialize_dynamodb_item(resp["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise
+
+
+def delete_expense_draft(table_name: str, user_id: str, draft_id: str) -> bool:
+    """Delete a draft owned by `user_id` (returns False if missing)."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.delete_item(
+            Key={"userId": user_id, "draftId": draft_id},
+            ConditionExpression="attribute_exists(draftId)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def transact_confirm_draft_to_expense(
+    *,
+    drafts_table: str,
+    expenses_table: str,
+    user_id: str,
+    draft_id: str,
+    expense_item: dict[str, Any],
+    now_epoch: int | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """
+    Atomically write confirmed Expense (`expenseId = draftId`) and delete the draft via TransactWriteItems.
+    Returns `(created, expense_dict)` cleanly; on TransactionCanceledException checks if already confirmed.
+    """
+    serializer = TypeSerializer()
+    client = boto3.client("dynamodb")
+    now_ts = int(now_epoch if now_epoch is not None else time.time())
+    sanitized_exp = sanitize_for_dynamodb(expense_item)
+    ddb_item = {k: serializer.serialize(v) for k, v in sanitized_exp.items()}
+
+    try:
+        client.transact_write_items(
+            TransactItems=[
+                {
+                    "Put": {
+                        "TableName": expenses_table,
+                        "Item": ddb_item,
+                        "ConditionExpression": "attribute_not_exists(expenseId)",
+                    }
+                },
+                {
+                    "Delete": {
+                        "TableName": drafts_table,
+                        "Key": {
+                            "userId": serializer.serialize(user_id),
+                            "draftId": serializer.serialize(draft_id),
+                        },
+                        "ConditionExpression": "attribute_exists(draftId) AND #ttl > :now_ts",
+                        "ExpressionAttributeNames": {"#ttl": "ttl"},
+                        "ExpressionAttributeValues": {":now_ts": serializer.serialize(now_ts)},
+                    }
+                },
+            ]
+        )
+        return True, serialize_dynamodb_item(sanitized_exp)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+            raise
+        existing = get_expense_by_id(expenses_table, user_id, draft_id)
+        if existing:
+            return False, existing
+        raise ConflictError("Draft could not be confirmed concurrently (expired or modified).") from exc

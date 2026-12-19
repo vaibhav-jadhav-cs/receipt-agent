@@ -616,6 +616,27 @@ Resources:
         - AttributeName: sha256
           KeyType: RANGE
 
+  ExpenseDraftsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-expense-drafts"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: draftId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: draftId
+          KeyType: RANGE
+
   # ---------------------------------------------------------------------------
   # Authentication: Amazon Cognito User Pool & App Client (no client secret)
   # ---------------------------------------------------------------------------
@@ -1141,7 +1162,7 @@ Resources:
       MemorySize: 512
       Layers:
         - !Ref StrandsLayer
-      Description: Read-only Strands Q&A agent on Bedrock with closure-bound user isolation and ChatSessions memory.
+      Description: Strands Q&A & safe ExpenseDraft assistant on configured LLM provider with closure-bound user isolation.
       Environment:
         Variables:
           LLM_PROVIDER: !Ref LlmProvider
@@ -1149,8 +1170,15 @@ Resources:
           GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
           CHAT_MODEL_ID: !Ref ChatModelId
           EXPENSES_TABLE: !Ref ExpensesTable
+          EXPENSE_DRAFTS_TABLE: !Ref ExpenseDraftsTable
+          DRAFT_TTL_HOURS: !Ref DraftTtlHours
           CHAT_SESSIONS_TABLE: !Ref ChatSessionsTable
           USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          CATEGORIES_TABLE: !Ref CategoriesTable
+          BUDGETS_TABLE: !Ref BudgetsTable
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
           MAX_CHAT_MESSAGES_PER_USER_PER_DAY: !Ref MaxChatMessagesPerUserPerDay
       Policies:
         - Version: "2012-10-17"
@@ -1164,6 +1192,31 @@ Resources:
                 - !GetAtt ExpensesTable.Arn
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
                 - !Sub "${ExpensesTable.Arn}/index/ByVendorKey"
+                - !Sub "${ExpensesTable.Arn}/index/ByDupHash"
+            - Sid: AllowWriteExpenseDraftsOnly
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:PutItem
+              Resource: !GetAtt ExpenseDraftsTable.Arn
+            - Sid: AllowReadAndEnsureCategories
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt CategoriesTable.Arn
+            - Sid: AllowReadSupportingTables
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:GetItem
+              Resource:
+                - !GetAtt BudgetsTable.Arn
+                - !GetAtt WarrantyItemsTable.Arn
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
             - Sid: AllowManageChatSessions
               Effect: Allow
               Action:
@@ -1175,6 +1228,7 @@ Resources:
             - Sid: AllowIncrementChatDailyCounter
               Effect: Allow
               Action:
+                - dynamodb:GetItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt UsageCountersTable.Arn
             - Sid: AllowInvokeChatModel
@@ -1205,6 +1259,12 @@ Resources:
                 Resource: !Ref GeminiApiKeyKmsKeyArn
               - !Ref "AWS::NoValue"
       Events:
+        GetChatHealth:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /chat/health
+            Method: GET
         PostChat:
           Type: HttpApi
           Properties:
@@ -1223,6 +1283,81 @@ Resources:
             ApiId: !Ref ReceiptApi
             Path: /chat/sessions/{id}
             Method: DELETE
+
+  DraftsApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-drafts-api"
+      CodeUri: backend/functions/drafts_api/
+      Timeout: 15
+      MemorySize: 256
+      Description: List, edit, discard, and atomically confirm chat ExpenseDrafts into Expenses.
+      Environment:
+        Variables:
+          EXPENSE_DRAFTS_TABLE: !Ref ExpenseDraftsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          CATEGORIES_TABLE: !Ref CategoriesTable
+          CORRECTIONS_TABLE: !Ref CorrectionsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowManageExpenseDrafts
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt ExpenseDraftsTable.Arn
+            - Sid: AllowCreateConfirmedExpense
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt ExpensesTable.Arn
+            - Sid: AllowCheckDuplicateHashes
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub "${ExpensesTable.Arn}/index/ByDupHash"
+            - Sid: AllowReadAndEnsureCategoriesForDrafts
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt CategoriesTable.Arn
+            - Sid: AllowApplyLearnedVendorRulesOnConfirm
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource: !GetAtt CorrectionsTable.Arn
+      Events:
+        ListDrafts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /drafts
+            Method: GET
+        PatchDraft:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /drafts/{id}
+            Method: PATCH
+        DeleteDraft:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /drafts/{id}
+            Method: DELETE
+        ConfirmDraft:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /drafts/{id}/confirm
+            Method: POST
 
   VoiceEditFunction:
     Type: AWS::Serverless::Function
@@ -2433,6 +2568,10 @@ Outputs:
   ReceiptHashesTableName:
     Description: DynamoDB ReceiptHashes table name
     Value: !Ref ReceiptHashesTable
+
+  ExpenseDraftsTableName:
+    Description: DynamoDB ExpenseDrafts table name
+    Value: !Ref ExpenseDraftsTable
 
   Region:
     Description: AWS deployment region

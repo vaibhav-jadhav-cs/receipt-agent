@@ -325,7 +325,7 @@ def test_graceful_failure_paths_with_gemini_unconfigured_or_error(monkeypatch: p
     )
     assert chat_res["ok"] is False
     assert chat_res["statusCode"] == 503
-    assert chat_res["code"] == "GEMINI_UNAVAILABLE"
+    assert chat_res["code"] in ("PROVIDER_UNAVAILABLE", "CONFIG_ERROR")
 
 
 @mock_aws

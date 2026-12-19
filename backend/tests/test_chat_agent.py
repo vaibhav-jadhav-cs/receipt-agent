@@ -341,7 +341,7 @@ def test_chat_tool_call_limit_timeout_daily_cap_and_session_isolation(monkeypatc
     monkeypatch.setattr(chat_app, "_create_chat_model", lambda _mid: slow_model)
     timeout_res = chat_app.lambda_handler(_chat_http_event("u1", "/chat", body={"message": "Slow query"}), None)
     assert timeout_res["statusCode"] == 504
-    assert json.loads(timeout_res["body"])["error"]["code"] == "CHAT_TIMEOUT"
+    assert json.loads(timeout_res["body"])["error"]["code"] == "TIMEOUT"
     monkeypatch.setattr(chat_app, "CHAT_AGENT_TIMEOUT_SECONDS", 21.0)
 
     # 3. History trimming to last 10 messages + 404 isolation on GET/DELETE /chat/sessions/{id}
@@ -376,4 +376,4 @@ def test_chat_tool_call_limit_timeout_daily_cap_and_session_isolation(monkeypatc
     assert r1["statusCode"] == 200
     assert r2["statusCode"] == 200
     assert r3["statusCode"] == 429
-    assert json.loads(r3["body"])["error"]["code"] == "DAILY_CHAT_LIMIT_REACHED"
+    assert json.loads(r3["body"])["error"]["code"] == "DAILY_LIMIT"

@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   bulkOrganiseExpenses,
+  confirmDraft,
+  discardDraft,
   getCategories,
   getExpenseDetail,
+  listDrafts,
   listExpenses,
   listTags,
   recategorizeExpenses,
@@ -11,6 +14,7 @@ import {
 import CategoryBadge from "../components/CategoryBadge";
 import RecategorizeDialog from "../components/RecategorizeDialog";
 import SpeakToFix from "../components/SpeakToFix";
+import { formatDraftExpiryCountdown } from "../utils/chatDrafts";
 
 const STATUS_OPTIONS = ["ALL", "NEEDS_REVIEW", "VALIDATED", "CONFIRMED"];
 const TYPE_OPTIONS = ["ALL", "BUSINESS", "PERSONAL", "UNSET"];
@@ -129,6 +133,10 @@ export default function Expenses({
   const [truncatedMsg, setTruncatedMsg] = useState("");
   const [categories, setCategories] = useState([]);
   const [availableTags, setAvailableTags] = useState([]);
+  const [drafts, setDrafts] = useState([]);
+  const [showDraftsView, setShowDraftsView] = useState(false);
+  const [draftBusyId, setDraftBusyId] = useState("");
+  const [draftDupMap, setDraftDupMap] = useState({});
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [savingId, setSavingId] = useState("");
@@ -227,9 +235,14 @@ export default function Expenses({
 
   const refreshMetadata = useCallback(async () => {
     try {
-      const [catRes, tagRes] = await Promise.all([getCategories(), listTags()]);
+      const [catRes, tagRes, draftRes] = await Promise.all([
+        getCategories(),
+        listTags(),
+        listDrafts().catch(() => ({ drafts: [] })),
+      ]);
       setCategories(catRes.categories || []);
       setAvailableTags(tagRes.tags || []);
+      setDrafts(draftRes?.drafts || []);
     } catch {
       // Non-fatal metadata fetch failure.
     }
@@ -594,6 +607,51 @@ export default function Expenses({
     }
   }
 
+  async function handleConfirmDraftRow(draftId, acknowledgeDuplicate = false) {
+    setDraftBusyId(draftId);
+    setError("");
+    setInfo("");
+    try {
+      const res = await confirmDraft(draftId, { acknowledgeDuplicate });
+      setDraftDupMap((prev) => {
+        const next = { ...prev };
+        delete next[draftId];
+        return next;
+      });
+      setInfo(
+        `Confirmed draft (${res?.expense?.vendorName || draftId}) and saved to Expenses.`
+      );
+      await fetchExpenses();
+    } catch (err) {
+      if (err.status === 409 && err.code === "DUPLICATE_SUSPECTED") {
+        setDraftDupMap((prev) => ({
+          ...prev,
+          [draftId]: err.duplicateExpenseIds || ["existing"],
+        }));
+        setError(err.message || "Possible duplicate expense detected.");
+      } else {
+        setError(err.message || "Failed to confirm draft.");
+      }
+    } finally {
+      setDraftBusyId("");
+    }
+  }
+
+  async function handleDiscardDraftRow(draftId) {
+    setDraftBusyId(draftId);
+    setError("");
+    setInfo("");
+    try {
+      await discardDraft(draftId);
+      setDrafts((prev) => prev.filter((d) => d.draftId !== draftId));
+      setInfo("Draft discarded.");
+    } catch (err) {
+      setError(err.message || "Failed to discard draft.");
+    } finally {
+      setDraftBusyId("");
+    }
+  }
+
   return (
     <section className="card">
       <div className="section-header">
@@ -601,15 +659,120 @@ export default function Expenses({
           <h2>Expenses</h2>
           <p className="muted">Search, filter, organise with tags/notes/types, and bulk-edit.</p>
         </div>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={fetchExpenses}
-          disabled={loading}
-        >
-          {loading ? "Refreshing..." : "Refresh"}
-        </button>
+        <div className="button-row">
+          <button
+            type="button"
+            className={`btn ${showDraftsView ? "btn-primary" : "btn-secondary"}`}
+            aria-pressed={showDraftsView}
+            onClick={() => setShowDraftsView((v) => !v)}
+          >
+            Drafts ({drafts.length})
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={fetchExpenses}
+            disabled={loading}
+          >
+            {loading ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
       </div>
+
+      {showDraftsView && (
+        <div className="card" style={{ background: "#eff6ff", marginBottom: "1rem" }}>
+          <div className="section-header" style={{ marginBottom: "0.5rem" }}>
+            <div>
+              <h3 style={{ margin: 0 }}>Chat Expense Drafts ({drafts.length})</h3>
+              <p className="muted" style={{ margin: 0 }}>
+                Drafts created via Ask Receipt Agent stay here until you confirm or discard them.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setShowDraftsView(false)}
+            >
+              Hide Drafts
+            </button>
+          </div>
+          {drafts.length === 0 ? (
+            <p className="muted" style={{ margin: 0 }}>
+              No open drafts. Use Ask Receipt Agent to propose an expense draft.
+            </p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Vendor</th>
+                    <th>Date</th>
+                    <th>Total</th>
+                    <th>Category</th>
+                    <th>Expiry</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {drafts.map((d) => {
+                    const f = d.fields || d;
+                    const busy = draftBusyId === d.draftId;
+                    const dupIds = draftDupMap[d.draftId] || (d.possibleDuplicate ? d.duplicateExpenseIds || [] : []);
+                    return (
+                      <tr key={d.draftId}>
+                        <td>
+                          <strong>{f.vendorName || "-"}</strong>
+                          {dupIds.length > 0 && (
+                            <div className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
+                              Possible duplicate ({dupIds.slice(0, 2).join(", ")})
+                            </div>
+                          )}
+                        </td>
+                        <td>{f.invoiceDate || "-"}</td>
+                        <td>
+                          {f.currency || "INR"} {f.total || "-"}
+                        </td>
+                        <td>{f.category || "Uncategorised"}</td>
+                        <td>{formatDraftExpiryCountdown(d.expiresAt)}</td>
+                        <td>
+                          <div className="button-row">
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={busy}
+                              onClick={() => handleConfirmDraftRow(d.draftId, false)}
+                            >
+                              {busy ? "Working..." : "Confirm"}
+                            </button>
+                            {dupIds.length > 0 && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                disabled={busy}
+                                onClick={() => handleConfirmDraftRow(d.draftId, true)}
+                              >
+                                Confirm Anyway
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={busy}
+                              onClick={() => handleDiscardDraftRow(d.draftId)}
+                            >
+                              Discard
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       <datalist id="tags-autocomplete-list">
         {availableTags.map((item) => (

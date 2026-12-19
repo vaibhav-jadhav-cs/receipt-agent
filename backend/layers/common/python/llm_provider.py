@@ -53,7 +53,7 @@ def redact_error_message(raw: Any, extra_secrets: list[str] | None = None) -> st
     """Remove any cached/supplied API keys or query params from exception text."""
     text = redact_sensitive_text(raw)
     text = _HEADER_KEY_RE.sub(r"\1[REDACTED]", text)
-    for secret in list(_API_KEY_CACHE.values()) + list(extra_secrets or []):
+    for secret in list((_API_KEY_CACHE or {}).values()) + list(extra_secrets or []):
         if secret and len(secret) >= 6:
             text = text.replace(secret, "[REDACTED]")
     return text
@@ -80,7 +80,7 @@ def get_gemini_api_key(
     if not resolved_param:
         raise ValueError("GEMINI_API_KEY_PARAM environment variable is not configured.")
 
-    cached = _API_KEY_CACHE.get(resolved_param)
+    cached = (_API_KEY_CACHE or {}).get(resolved_param)
     if cached:
         return cached
 

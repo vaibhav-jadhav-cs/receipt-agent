@@ -10,12 +10,13 @@ from decimal import Decimal
 from typing import Any, Callable, Iterable
 
 from analytics import ist_today
-from config import MAX_TAGS_PER_EXPENSE, VOICE_EDIT_MAX_TAG_OPS
+from config import ALLOWED_DRAFT_CURRENCIES, DEFAULT_CURRENCY, MAX_TAGS_PER_EXPENSE, VOICE_EDIT_MAX_TAG_OPS
 from models import ValidationError
 from organise import (
     normalize_tag,
     validate_client_project,
     validate_expense_type,
+    validate_notes,
     validate_reimbursable,
     validate_tags,
 )
@@ -605,3 +606,92 @@ def extract_prompt_context_fields(expense: dict[str, Any]) -> dict[str, Any]:
         else:
             snapshot[field_name] = val
     return snapshot
+
+
+def validate_draft_fields(
+    raw: dict[str, Any],
+    *,
+    allowed_categories: Iterable[str],
+    today: date | None = None,
+    partial: bool = False,
+) -> dict[str, Any]:
+    """
+    Validate and normalise chat/UI ExpenseDraft fields strictly through the registered
+    editable_fields validators (plus validate_notes for drafts). Never duplicates field rules.
+    """
+    if not isinstance(raw, dict):
+        raise ValidationError("INVALID_DRAFT", "Draft fields must be a JSON object.")
+
+    ref_today = today or ist_today()
+    max_future_date = (ref_today + timedelta(days=1)).isoformat()
+    validated: dict[str, Any] = {}
+
+    if "vendorName" in raw or not partial:
+        vendor = normalize_vendor_name(raw.get("vendorName"))
+        if not vendor and not partial:
+            raise ValidationError("MISSING_VENDOR", "vendorName is required.")
+        validated["vendorName"] = vendor
+
+    if "total" in raw or not partial:
+        validated["total"] = parse_positive_money_2dp(raw.get("total"), "total")
+
+    if "currency" in raw or not partial:
+        raw_cur = raw.get("currency")
+        cur = str(raw_cur or DEFAULT_CURRENCY).strip().upper()
+        if cur not in ALLOWED_DRAFT_CURRENCIES:
+            raise ValidationError(
+                "INVALID_CURRENCY",
+                f"currency must be one of {list(ALLOWED_DRAFT_CURRENCIES)}.",
+            )
+        validated["currency"] = cur
+
+    if "invoiceDate" in raw or not partial:
+        raw_dt = raw.get("invoiceDate")
+        if raw_dt is None or raw_dt == "":
+            parsed_date = ref_today.isoformat()
+        else:
+            parsed_date = parse_invoice_date(
+                raw_dt,
+                "invoiceDate",
+                today=ref_today,
+                allow_relative=True,
+            )
+            if parsed_date is None:
+                parsed_date = ref_today.isoformat()
+        if parsed_date > max_future_date:
+            raise ValidationError(
+                "DATE_IN_FUTURE",
+                f"invoiceDate ({parsed_date}) cannot be more than 1 day in the future.",
+            )
+        validated["invoiceDate"] = parsed_date
+
+    if "category" in raw or not partial:
+        raw_cat = raw.get("category")
+        if raw_cat is None or str(raw_cat).strip() == "":
+            validated["category"] = None
+        else:
+            matched, _ = match_allowed_category(raw_cat, allowed_categories)
+            validated["category"] = matched
+
+    if "paymentMethod" in raw or not partial:
+        raw_pm = raw.get("paymentMethod")
+        if raw_pm is None or str(raw_pm).strip() == "":
+            validated["paymentMethod"] = "UNKNOWN"
+        else:
+            validated["paymentMethod"] = validate_payment_method(raw_pm)
+
+    if "tags" in raw or not partial:
+        raw_tags = raw.get("tags")
+        validated["tags"] = validate_tags([] if raw_tags is None else raw_tags)
+
+    if "expenseType" in raw or not partial:
+        raw_type = raw.get("expenseType")
+        validated["expenseType"] = (
+            validate_expense_type(raw_type) if raw_type is not None and raw_type != "" else None
+        )
+
+    if "notes" in raw or not partial:
+        raw_notes = raw.get("notes")
+        validated["notes"] = validate_notes(raw_notes) if raw_notes not in (None, "") else None
+
+    return validated
