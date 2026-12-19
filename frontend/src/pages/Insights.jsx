@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { dismissInsight, getInsights, refreshInsights } from "../api/client";
+import EmptyState from "../components/EmptyState";
+import PageHeader from "../components/PageHeader";
 
 function formatTypeLabel(type) {
   return String(type || "INSIGHT").replaceAll("_", " ");
@@ -103,22 +105,20 @@ export default function Insights({ onOpenExpense, onActiveCountChange }) {
 
   return (
     <section className="card">
-      <div className="section-header">
-        <div>
-          <h2>Spending Insights</h2>
-          <p className="muted">
-            Deterministic pattern detection: subscriptions, spikes, duplicates, outliers, and large new vendors.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={refreshing || loading}
-          onClick={handleRefresh}
-        >
-          {refreshing ? "Refreshing..." : "Refresh Insights"}
-        </button>
-      </div>
+      <PageHeader
+        title="Spending Insights"
+        subtitle="Deterministic pattern detection: subscriptions, spikes, duplicates, outliers, and large new vendors."
+        actions={
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={refreshing || loading}
+            onClick={handleRefresh}
+          >
+            {refreshing ? "Refreshing..." : "Refresh Insights"}
+          </button>
+        }
+      />
 
       {error && (
         <div className="alert alert-error" role="alert">
@@ -132,11 +132,16 @@ export default function Insights({ onOpenExpense, onActiveCountChange }) {
       )}
 
       {loading && insights.length === 0 ? (
-        <p className="muted">Loading insights...</p>
-      ) : insights.length === 0 ? (
-        <div className="alert alert-info">
-          No active insights right now. Click <strong>Refresh Insights</strong> after adding expenses.
+        <div className="form-stack" aria-label="Loading insights">
+          <div className="skeleton-block" style={{ width: "45%" }} />
+          <div className="skeleton-block" style={{ width: "100%", height: "64px" }} />
         </div>
+      ) : insights.length === 0 ? (
+        <EmptyState
+          message="No active insights right now. Refresh insights after adding expenses."
+          actionLabel="Refresh Insights"
+          onAction={handleRefresh}
+        />
       ) : (
         <div className="insights-list">
           {insights.map((ins) => {

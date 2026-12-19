@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { listReceipts } from "../api/client";
+import EmptyState from "../components/EmptyState";
+import PageHeader from "../components/PageHeader";
+import StatusBadge from "../components/StatusBadge";
 
 const FINAL_STATUSES = new Set(["EXTRACTED", "PROCESSED", "FAILED"]);
 const POLL_INTERVAL_MS = 3000;
@@ -60,30 +63,33 @@ export default function Receipts({ onSelectReceipt }) {
 
   return (
     <section className="card">
-      <div className="section-header">
-        <div>
-          <h2>Receipts</h2>
-          <p className="muted">
-            Your uploaded receipts, newest first.
-            {hasInProgressReceipt && " Auto-refreshing every 3s while processing..."}
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => fetchReceipts()}
-          disabled={loading}
-        >
-          {loading ? "Refreshing..." : "Refresh"}
-        </button>
-      </div>
+      <PageHeader
+        title="Receipts"
+        subtitle={`Your uploaded receipts, newest first.${
+          hasInProgressReceipt ? " Auto-refreshing every 3s while processing..." : ""
+        }`}
+        actions={
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => fetchReceipts()}
+            disabled={loading}
+          >
+            {loading ? "Refreshing..." : "Refresh"}
+          </button>
+        }
+      />
 
       {error && <div className="alert alert-error">{error}</div>}
 
       {loading && receipts.length === 0 ? (
-        <p className="muted">Loading receipts...</p>
+        <div className="form-stack" aria-label="Loading receipts">
+          <div className="skeleton-block" style={{ width: "60%" }} />
+          <div className="skeleton-block" style={{ width: "100%", height: "36px" }} />
+          <div className="skeleton-block" style={{ width: "100%", height: "36px" }} />
+        </div>
       ) : receipts.length === 0 ? (
-        <p className="muted">No receipts uploaded yet.</p>
+        <EmptyState message="No receipts uploaded yet." />
       ) : (
         <div className="table-wrap">
           <table className="receipts-table">
@@ -92,9 +98,9 @@ export default function Receipts({ onSelectReceipt }) {
                 <th>Receipt ID</th>
                 <th>File</th>
                 <th>Type</th>
-                <th>Size</th>
+                <th className="num">Size</th>
                 <th>Status</th>
-                <th>Confidence</th>
+                <th className="num">Confidence</th>
                 <th>Created</th>
                 <th></th>
               </tr>
@@ -109,17 +115,11 @@ export default function Receipts({ onSelectReceipt }) {
                   </td>
                   <td>{receipt.fileName || "original"}</td>
                   <td>{receipt.contentType}</td>
-                  <td>{formatSize(receipt.fileSize)}</td>
+                  <td className="num">{formatSize(receipt.fileSize)}</td>
                   <td>
-                    <span
-                      className={`badge badge-${(
-                        receipt.status || "unknown"
-                      ).toLowerCase()}`}
-                    >
-                      {receipt.status}
-                    </span>
+                    <StatusBadge status={receipt.status || "UNKNOWN"} />
                   </td>
-                  <td>
+                  <td className="num">
                     {typeof receipt.overallConfidence === "number"
                       ? `${Math.round(receipt.overallConfidence)}%`
                       : "—"}

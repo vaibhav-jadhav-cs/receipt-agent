@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { listExpenses } from "../api/client";
+import EmptyState from "../components/EmptyState";
+import PageHeader from "../components/PageHeader";
 
 function countBySeverity(issues = []) {
   const counts = { ERROR: 0, WARNING: 0, INFO: 0 };
@@ -59,31 +61,31 @@ export default function ReviewQueue({ onOpenReview, onCountsChange }) {
 
   return (
     <section className="card">
-      <div className="section-header">
-        <div>
-          <h2>Review Queue</h2>
-          <p className="muted">
-            Expenses flagged for human review ({total} pending).
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={loadQueue}
-          disabled={loading}
-        >
-          {loading ? "Refreshing..." : "Refresh"}
-        </button>
-      </div>
+      <PageHeader
+        title="Review Queue"
+        subtitle={`Expenses flagged for human review (${total} pending).`}
+        actions={
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={loadQueue}
+            disabled={loading}
+          >
+            {loading ? "Refreshing..." : "Refresh"}
+          </button>
+        }
+      />
 
       {error && <div className="alert alert-error" role="alert">{error}</div>}
 
       {loading && items.length === 0 ? (
-        <p className="muted">Loading review queue...</p>
-      ) : items.length === 0 ? (
-        <div className="alert alert-success">
-          All caught up! No expenses currently need review.
+        <div className="form-stack" aria-label="Loading review queue">
+          <div className="skeleton-block" style={{ width: "55%" }} />
+          <div className="skeleton-block" style={{ width: "100%", height: "36px" }} />
+          <div className="skeleton-block" style={{ width: "100%", height: "36px" }} />
         </div>
+      ) : items.length === 0 ? (
+        <EmptyState message="All caught up! No expenses currently need review." />
       ) : (
         <>
           <div className="table-wrap">
@@ -92,8 +94,8 @@ export default function ReviewQueue({ onOpenReview, onCountsChange }) {
                 <tr>
                   <th>Date</th>
                   <th>Vendor</th>
-                  <th>Total</th>
-                  <th>Issues</th>
+                  <th className="num">Total</th>
+                  <th className="num">Issues</th>
                   <th>Severities</th>
                   <th>Source</th>
                   <th></th>
@@ -106,14 +108,14 @@ export default function ReviewQueue({ onOpenReview, onCountsChange }) {
                     <tr key={exp.expenseId}>
                       <td>{exp.invoiceDate || "Missing"}</td>
                       <td>{exp.vendorName || "Missing"}</td>
-                      <td>
+                      <td className="num">
                         <strong>
                           {exp.total !== null && exp.total !== undefined
                             ? `${exp.currency ? `${exp.currency} ` : ""}${exp.total}`
                             : "Missing"}
                         </strong>
                       </td>
-                      <td>{(exp.issues || []).length}</td>
+                      <td className="num">{(exp.issues || []).length}</td>
                       <td>
                         <div className="severity-group">
                           {sev.ERROR > 0 && (
