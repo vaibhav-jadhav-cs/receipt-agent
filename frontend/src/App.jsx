@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { fetchAuthSession, getCurrentUser, signOut } from "aws-amplify/auth";
 import { getMissingEnvVars } from "./aws-config";
 import { getInsights, getMyPrefs, listExpenses } from "./api/client";
+import AppShell from "./components/AppShell";
 import Login from "./pages/Login";
 import Upload from "./pages/Upload";
 import Receipts from "./pages/Receipts";
@@ -140,6 +141,15 @@ export default function App() {
     setActivePage("expenses");
   }
 
+  function handleNavigate(targetPage) {
+    if (targetPage === "receipts") {
+      refreshCounts();
+    } else if (targetPage === "expenses") {
+      setExpensesFilter(null);
+    }
+    setActivePage(targetPage);
+  }
+
   if (missingEnv.length > 0) {
     return (
       <main className="container">
@@ -157,233 +167,94 @@ export default function App() {
   }
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-inner">
-          <span className="brand">Receipt Agent</span>
-          {user && (
-            <nav className="nav-actions" aria-label="Primary navigation">
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "dashboard" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("dashboard")}
-              >
-                Dashboard
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "gst" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("gst")}
-              >
-                GST
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "budgets" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("budgets")}
-              >
-                Budgets
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "warranty" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("warranty")}
-              >
-                Warranty
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "prices" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("prices")}
-              >
-                Prices
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "subscriptions" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("subscriptions")}
-              >
-                Subscriptions
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "reports" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("reports")}
-              >
-                Reports
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "export" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("export")}
-              >
-                Export
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "chat" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("chat")}
-              >
-                Chat
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "insights" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("insights")}
-              >
-                Insights{" "}
-                {activeInsightsCount > 0 && (
-                  <span
-                    className="nav-count nav-count-amber"
-                    aria-label={`${activeInsightsCount} active insights`}
-                  >
-                    {activeInsightsCount}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "upload" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("upload")}
-              >
-                Upload
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${
-                  activePage === "receipts" || activePage === "receiptDetail"
-                    ? "nav-btn-active"
-                    : ""
-                }`}
-                onClick={() => {
-                  refreshCounts();
-                  setActivePage("receipts");
-                }}
-              >
-                Receipts
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${
-                  activePage === "reviewQueue" || activePage === "expenseReview"
-                    ? "nav-btn-active"
-                    : ""
-                }`}
-                onClick={() => setActivePage("reviewQueue")}
-              >
-                Review{" "}
-                <span className="nav-count" aria-label={`${needsReviewCount} items needing review`}>
-                  {needsReviewCount}
-                </span>
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "expenses" ? "nav-btn-active" : ""}`}
-                onClick={() => {
-                  setExpensesFilter(null);
-                  setActivePage("expenses");
-                }}
-              >
-                Expenses
-              </button>
-              <button
-                type="button"
-                className={`nav-btn ${activePage === "settings" ? "nav-btn-active" : ""}`}
-                onClick={() => setActivePage("settings")}
-              >
-                Settings
-              </button>
-              <span className="user-pill">{user.email}</span>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={handleSignOut}>
-                Sign Out
-              </button>
-            </nav>
-          )}
+    <AppShell
+      user={user}
+      activePage={activePage}
+      onNavigate={handleNavigate}
+      onSignOut={handleSignOut}
+      needsReviewCount={needsReviewCount}
+      activeInsightsCount={activeInsightsCount}
+    >
+      {checkingAuth ? (
+        <div className="card">
+          <p className="muted">Checking session...</p>
         </div>
-      </header>
-
-      <main className="container">
-        {checkingAuth ? (
-          <div className="card">
-            <p className="muted">Checking session...</p>
-          </div>
-        ) : !user ? (
-          <Login onAuthSuccess={checkAuth} />
-        ) : activePage === "dashboard" ? (
-          <Dashboard
-            onFilterExpenses={openFilteredExpenses}
-            onOpenReviewQueue={() => setActivePage("reviewQueue")}
-            onOpenGstReport={() => setActivePage("gst")}
-            onOpenBudgets={() => setActivePage("budgets")}
-            onOpenWarranty={() => setActivePage("warranty")}
-            onOpenPrices={() => setActivePage("prices")}
-            onOpenSubscriptions={() => setActivePage("subscriptions")}
-          />
-        ) : activePage === "budgets" ? (
-          <Budgets onOpenReviewQueue={() => setActivePage("reviewQueue")} />
-        ) : activePage === "warranty" ? (
-          <Warranty onOpenExpense={openExpenseReview} />
-        ) : activePage === "prices" ? (
-          <PriceWatch onOpenExpense={openExpenseReview} />
-        ) : activePage === "subscriptions" ? (
-          <Subscriptions onOpenExpense={openExpenseReview} />
-        ) : activePage === "reports" ? (
-          <Reports onOpenExport={() => setActivePage("export")} />
-        ) : activePage === "gst" ? (
-          <GstReport
-            onOpenReview={openExpenseReview}
-            onSelectReceipt={openReceiptDetail}
-          />
-        ) : activePage === "export" ? (
-          <Export
-            onOpenMissingBreakup={() =>
-              openFilteredExpenses({ missingTaxBreakup: true })
-            }
-          />
-        ) : activePage === "chat" ? (
-          <Chat onOpenReceipt={openReceiptDetail} />
-        ) : activePage === "insights" ? (
-          <Insights
-            onOpenExpense={openExpenseReview}
-            onActiveCountChange={setActiveInsightsCount}
-          />
-        ) : activePage === "upload" ? (
-          <Upload
-            onUploadComplete={() => setActivePage("receipts")}
-            onOpenReceipt={openReceiptDetail}
-            onOpenExpense={openExpenseReview}
-          />
-        ) : activePage === "receipts" ? (
-          <Receipts onSelectReceipt={openReceiptDetail} />
-        ) : activePage === "receiptDetail" && selectedReceiptId ? (
-          <ReceiptDetail
-            receiptId={selectedReceiptId}
-            onBack={() => setActivePage("receipts")}
-          />
-        ) : activePage === "reviewQueue" ? (
-          <ReviewQueue
-            onOpenReview={openExpenseReview}
-            onCountsChange={handleCountsChange}
-          />
-        ) : activePage === "expenseReview" && selectedExpenseId ? (
-          <ExpenseReview
-            expenseId={selectedExpenseId}
-            queueIds={reviewQueueIds}
-            onSelectExpense={(nextId) => openExpenseReview(nextId)}
-            onBack={() => setActivePage("reviewQueue")}
-            onRefreshCounts={refreshCounts}
-          />
-        ) : activePage === "settings" ? (
-          <Settings onAccountDeleted={handleSignOut} />
-        ) : (
-          <Expenses
-            onSelectReceipt={openReceiptDetail}
-            onOpenReview={openExpenseReview}
-            onCountsChange={handleCountsChange}
-            initialFilter={expensesFilter}
-          />
-        )}
-      </main>
-    </div>
+      ) : !user ? (
+        <Login onAuthSuccess={checkAuth} />
+      ) : activePage === "dashboard" ? (
+        <Dashboard
+          onFilterExpenses={openFilteredExpenses}
+          onOpenReviewQueue={() => setActivePage("reviewQueue")}
+          onOpenGstReport={() => setActivePage("gst")}
+          onOpenBudgets={() => setActivePage("budgets")}
+          onOpenWarranty={() => setActivePage("warranty")}
+          onOpenPrices={() => setActivePage("prices")}
+          onOpenSubscriptions={() => setActivePage("subscriptions")}
+        />
+      ) : activePage === "budgets" ? (
+        <Budgets onOpenReviewQueue={() => setActivePage("reviewQueue")} />
+      ) : activePage === "warranty" ? (
+        <Warranty onOpenExpense={openExpenseReview} />
+      ) : activePage === "prices" ? (
+        <PriceWatch onOpenExpense={openExpenseReview} />
+      ) : activePage === "subscriptions" ? (
+        <Subscriptions onOpenExpense={openExpenseReview} />
+      ) : activePage === "reports" ? (
+        <Reports onOpenExport={() => setActivePage("export")} />
+      ) : activePage === "gst" ? (
+        <GstReport
+          onOpenReview={openExpenseReview}
+          onSelectReceipt={openReceiptDetail}
+        />
+      ) : activePage === "export" ? (
+        <Export
+          onOpenMissingBreakup={() =>
+            openFilteredExpenses({ missingTaxBreakup: true })
+          }
+        />
+      ) : activePage === "chat" ? (
+        <Chat onOpenReceipt={openReceiptDetail} />
+      ) : activePage === "insights" ? (
+        <Insights
+          onOpenExpense={openExpenseReview}
+          onActiveCountChange={setActiveInsightsCount}
+        />
+      ) : activePage === "upload" ? (
+        <Upload
+          onUploadComplete={() => setActivePage("receipts")}
+          onOpenReceipt={openReceiptDetail}
+          onOpenExpense={openExpenseReview}
+        />
+      ) : activePage === "receipts" ? (
+        <Receipts onSelectReceipt={openReceiptDetail} />
+      ) : activePage === "receiptDetail" && selectedReceiptId ? (
+        <ReceiptDetail
+          receiptId={selectedReceiptId}
+          onBack={() => setActivePage("receipts")}
+        />
+      ) : activePage === "reviewQueue" ? (
+        <ReviewQueue
+          onOpenReview={openExpenseReview}
+          onCountsChange={handleCountsChange}
+        />
+      ) : activePage === "expenseReview" && selectedExpenseId ? (
+        <ExpenseReview
+          expenseId={selectedExpenseId}
+          queueIds={reviewQueueIds}
+          onSelectExpense={(nextId) => openExpenseReview(nextId)}
+          onBack={() => setActivePage("reviewQueue")}
+          onRefreshCounts={refreshCounts}
+        />
+      ) : activePage === "settings" ? (
+        <Settings onAccountDeleted={handleSignOut} />
+      ) : (
+        <Expenses
+          onSelectReceipt={openReceiptDetail}
+          onOpenReview={openExpenseReview}
+          onCountsChange={handleCountsChange}
+          initialFilter={expensesFilter}
+        />
+      )}
+    </AppShell>
   );
 }

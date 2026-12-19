@@ -1,0 +1,124 @@
+/* Receipt Agent Design System Tokens (Calm Fintech) */
+
+:root {
+  color-scheme: light dark;
+
+  /* Typography */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Devanagari", sans-serif;
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 20px;
+  --text-xl: 24px;
+  --text-2xl: 30px;
+  --leading: 1.5;
+
+  /* Spacing (4px scale) */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+
+  /* Radii */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  /* Layout */
+  --sidebar-width: 240px;
+  --content-max-width: 1200px;
+
+  /* Light Theme Palette */
+  --bg: #F6F7FB;
+  --surface: #FFFFFF;
+  --surface-subtle: #F9FAFB;
+  --border: #E5E7EB;
+  --border-strong: #D1D5DB;
+  --text: #111827;
+  --muted: #5B6472;
+
+  --primary: #4F46E5;
+  --primary-hover: #4338CA;
+  --primary-soft: #EEF2FF;
+  --on-primary: #FFFFFF;
+
+  --success: #15803D;
+  --success-bg: #DCFCE7;
+  --success-border: #86EFAC;
+
+  --warning: #B45309;
+  --warning-bg: #FEF3C7;
+  --warning-border: #FCD34D;
+
+  --danger: #B91C1C;
+  --danger-bg: #FEE2E2;
+  --danger-border: #FCA5A5;
+
+  --info: #1D4ED8;
+  --info-bg: #DBEAFE;
+  --info-border: #93C5FD;
+
+  /* Chart Palette */
+  --chart-1: #4F46E5;
+  --chart-2: #0891B2;
+  --chart-3: #D97706;
+  --chart-4: #DB2777;
+  --chart-5: #16A34A;
+  --chart-6: #7C3AED;
+  --chart-grid: #E5E7EB;
+
+  /* Elevation */
+  --shadow-card: 0 1px 3px rgba(17, 24, 39, 0.06), 0 1px 2px rgba(17, 24, 39, 0.04);
+  --shadow-modal: 0 20px 40px rgba(15, 23, 42, 0.18);
+  --backdrop: rgba(15, 23, 42, 0.45);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0F1220;
+    --surface: #171B2D;
+    --surface-subtle: #1E243B;
+    --border: #2A3050;
+    --border-strong: #3A426B;
+    --text: #E5E7EB;
+    --muted: #9AA3B2;
+
+    --primary: #818CF8;
+    --primary-hover: #6366F1;
+    --primary-soft: rgba(129, 140, 248, 0.16);
+    --on-primary: #0F1220;
+
+    --success: #4ADE80;
+    --success-bg: rgba(21, 128, 61, 0.24);
+    --success-border: rgba(74, 222, 128, 0.35);
+
+    --warning: #FBBF24;
+    --warning-bg: rgba(180, 83, 9, 0.24);
+    --warning-border: rgba(251, 191, 36, 0.38);
+
+    --danger: #F87171;
+    --danger-bg: rgba(185, 28, 28, 0.26);
+    --danger-border: rgba(248, 113, 113, 0.4);
+
+    --info: #60A5FA;
+    --info-bg: rgba(29, 78, 216, 0.25);
+    --info-border: rgba(96, 165, 250, 0.38);
+
+    --chart-1: #818CF8;
+    --chart-2: #22D3EE;
+    --chart-3: #FBBF24;
+    --chart-4: #F472B6;
+    --chart-5: #4ADE80;
+    --chart-6: #A78BFA;
+    --chart-grid: #2A3050;
+
+    --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.32);
+    --shadow-modal: 0 24px 48px rgba(0, 0, 0, 0.55);
+    --backdrop: rgba(5, 7, 15, 0.68);
+  }
+}

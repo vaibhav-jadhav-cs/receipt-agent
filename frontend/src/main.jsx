@@ -3,7 +3,9 @@ import { createRoot } from "react-dom/client";
 import { Amplify } from "aws-amplify";
 import { amplifyConfig, getMissingEnvVars } from "./aws-config";
 import App from "./App.jsx";
-import "./index.css";
+import "./styles/tokens.css";
+import "./styles/base.css";
+import "./styles/components.css";
 
 const missingVars = getMissingEnvVars();
 if (missingVars.length === 0) {
