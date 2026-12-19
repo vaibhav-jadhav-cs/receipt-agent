@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { listReceipts } from "../api/client";
 import EmptyState from "../components/EmptyState";
 import PageHeader from "../components/PageHeader";
+import ShopAvatar from "../components/ShopAvatar";
 import StatusBadge from "../components/StatusBadge";
 
 const FINAL_STATUSES = new Set(["EXTRACTED", "PROCESSED", "FAILED"]);
@@ -64,6 +65,7 @@ export default function Receipts({ onSelectReceipt }) {
   return (
     <section className="card">
       <PageHeader
+        icon="receipts"
         title="Receipts"
         subtitle={`Your uploaded receipts, newest first.${
           hasInProgressReceipt ? " Auto-refreshing every 3s while processing..." : ""
@@ -113,7 +115,12 @@ export default function Receipts({ onSelectReceipt }) {
                       {receipt.receiptId.slice(0, 8)}...
                     </code>
                   </td>
-                  <td>{receipt.fileName || "original"}</td>
+                  <td>
+                    <div className="vendor-cell">
+                      <ShopAvatar name={receipt.fileName || "Receipt"} size="sm" />
+                      <span>{receipt.fileName || "original"}</span>
+                    </div>
+                  </td>
                   <td>{receipt.contentType}</td>
                   <td className="num">{formatSize(receipt.fileSize)}</td>
                   <td>

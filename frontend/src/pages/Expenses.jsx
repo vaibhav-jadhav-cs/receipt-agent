@@ -13,6 +13,7 @@ import {
 } from "../api/client";
 import CategoryBadge from "../components/CategoryBadge";
 import RecategorizeDialog from "../components/RecategorizeDialog";
+import ShopAvatar from "../components/ShopAvatar";
 import SpeakToFix from "../components/SpeakToFix";
 import { formatDraftExpiryCountdown } from "../utils/chatDrafts";
 
@@ -1335,7 +1336,7 @@ export default function Expenses({
                   <th>Vendor &amp; Organise</th>
                   <th>Category</th>
                   <th>Change Category</th>
-                  <th>Total</th>
+                  <th className="num">Total</th>
                   <th>Status</th>
                   <th></th>
                 </tr>
@@ -1353,7 +1354,10 @@ export default function Expenses({
                     </td>
                     <td>{expense.invoiceDate || "—"}</td>
                     <td>
-                      <div style={{ fontWeight: 600 }}>{expense.vendorName || "—"}</div>
+                      <div className="vendor-cell">
+                        <ShopAvatar name={expense.vendorName || "Unknown"} size="sm" />
+                        <div style={{ fontWeight: 600 }}>{expense.vendorName || "—"}</div>
+                      </div>
                       <div className="filter-chip-row" style={{ marginTop: "0.25rem" }}>
                         <TypeBadge type={expense.expenseType} />
                         {expense.reimbursable && (
@@ -1402,7 +1406,7 @@ export default function Expenses({
                         ))}
                       </select>
                     </td>
-                    <td>
+                    <td className="num money">
                       <strong>
                         {expense.total !== null && expense.total !== undefined
                           ? `${expense.currency ? `${expense.currency} ` : ""}${expense.total}`

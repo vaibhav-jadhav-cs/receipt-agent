@@ -62,6 +62,7 @@ export default function ReviewQueue({ onOpenReview, onCountsChange }) {
   return (
     <section className="card">
       <PageHeader
+        icon="review"
         title="Review Queue"
         subtitle={`Expenses flagged for human review (${total} pending).`}
         actions={

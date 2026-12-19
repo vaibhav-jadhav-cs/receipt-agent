@@ -11,6 +11,7 @@ import {
   updateDraft,
 } from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
+import Logo from "../components/Logo";
 import {
   CHAT_SUGGESTIONS,
   CURRENCY_OPTIONS,
@@ -817,7 +818,14 @@ export default function Chat({ onOpenReceipt }) {
                 className={`chat-bubble ${msg.role === "user" ? "chat-user" : "chat-assistant"}`}
               >
                 <div className="chat-role-label">
-                  {msg.role === "user" ? "You" : "Receipt Agent"}
+                  {msg.role === "user" ? (
+                    "You"
+                  ) : (
+                    <span className="chat-assistant-brand">
+                      <Logo variant="mark" size={20} />
+                      <span>Receipt Agent</span>
+                    </span>
+                  )}
                 </div>
                 <div className="chat-text">{msg.content}</div>
 
@@ -913,9 +921,21 @@ export default function Chat({ onOpenReceipt }) {
 
         {sending && (
           <div className="chat-bubble chat-assistant" aria-label="Assistant typing">
-            <div className="chat-role-label">Receipt Agent</div>
-            <div className="muted" style={{ margin: 0 }}>
-              Querying your expenses and computing totals...
+            <div className="chat-role-label">
+              <span className="chat-assistant-brand">
+                <Logo variant="mark" size={20} />
+                <span>Receipt Agent</span>
+              </span>
+            </div>
+            <div className="typing-indicator" role="status">
+              <span className="typing-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span className="muted" style={{ margin: 0 }}>
+                Querying your expenses and computing totals...
+              </span>
             </div>
           </div>
         )}

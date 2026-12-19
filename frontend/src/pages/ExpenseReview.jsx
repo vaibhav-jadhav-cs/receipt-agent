@@ -13,7 +13,9 @@ import {
 } from "../api/client";
 import CategoryBadge from "../components/CategoryBadge";
 import RecategorizeDialog from "../components/RecategorizeDialog";
+import ShopAvatar from "../components/ShopAvatar";
 import SpeakToFix from "../components/SpeakToFix";
+import StatusBadge from "../components/StatusBadge";
 import { validateExpenseForm } from "../utils/validation";
 
 function toFormState(expense) {
@@ -68,6 +70,7 @@ export default function ExpenseReview({
   const [saving, setSaving] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [forceConfirm, setForceConfirm] = useState(false);
+  const [imageZoomed, setImageZoomed] = useState(false);
   const [recatPrompt, setRecatPrompt] = useState(null);
   const [recatBusy, setRecatBusy] = useState(false);
   const [warrantyItems, setWarrantyItems] = useState([]);
@@ -382,9 +385,40 @@ export default function ExpenseReview({
       ) : !expense ? (
         <p className="muted">Expense not found.</p>
       ) : (
+        <>
+        <div className="review-vendor-header">
+          <div className="review-vendor-left">
+            <ShopAvatar name={expense.vendorName || "Unknown"} size="lg" />
+            <div>
+              <h3 style={{ margin: 0 }}>{expense.vendorName || "Unknown vendor"}</h3>
+              <div className="muted" style={{ margin: "2px 0 0", fontSize: "0.85rem" }}>
+                {expense.invoiceDate || "No date"} &middot; {expense.invoiceNumber || "No invoice #"}
+              </div>
+            </div>
+          </div>
+          <div className="review-vendor-right">
+            <span className="review-vendor-total money">
+              {expense.currency || "INR"} {expense.total ?? "0.00"}
+            </span>
+            <StatusBadge status={expense.status} />
+          </div>
+        </div>
+
         <div className="detail-grid">
-          <div className="preview-pane">
-            <h3>Receipt Preview</h3>
+          <div className="preview-pane preview-pane-sticky">
+            <div className="section-header" style={{ marginBottom: "0.5rem" }}>
+              <h3 style={{ margin: 0 }}>Receipt Preview</h3>
+              {originalUrl && receipt?.contentType !== "application/pdf" && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  aria-pressed={imageZoomed}
+                  onClick={() => setImageZoomed((z) => !z)}
+                >
+                  {imageZoomed ? "Reset zoom" : "Zoom 1.5x"}
+                </button>
+              )}
+            </div>
             {focusedField && activeBox && (
               <p className="helper-text">
                 Highlighting <strong>{focusedField}</strong> bounding box from Textract.
@@ -402,7 +436,7 @@ export default function ExpenseReview({
                 </p>
               </div>
             ) : (
-              <div className="image-bbox-wrap">
+              <div className={`image-bbox-wrap ${imageZoomed ? "image-zoomed" : ""}`}>
                 <img
                   src={originalUrl}
                   alt={receipt?.fileName || "Receipt image"}
@@ -901,7 +935,7 @@ export default function ExpenseReview({
                 </label>
               )}
 
-              <div className="button-row" style={{ flexWrap: "wrap" }}>
+              <div className="button-row review-sticky-actions" style={{ flexWrap: "wrap" }}>
                 <button type="submit" className="btn btn-secondary" disabled={saving || confirming}>
                   {saving ? "Saving..." : "Save"}
                 </button>
@@ -1224,6 +1258,7 @@ export default function ExpenseReview({
             )}
           </div>
         </div>
+        </>
       )}
     </section>
   );

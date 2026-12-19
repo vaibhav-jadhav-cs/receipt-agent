@@ -90,6 +90,24 @@ export default function UploadDropzone({ onFilesSelected, onFileSelected, disabl
           disabled={disabled}
           hidden
         />
+        <div className="dropzone-illustration" aria-hidden="true">
+          <svg width="56" height="56" viewBox="0 0 56 56" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="6" y="6" width="44" height="44" rx="14" fill="var(--primary-soft)" />
+            <path
+              d="M28 36V20M28 20L22 26M28 20L34 26"
+              stroke="var(--primary)"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M19 36v2a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-2"
+              stroke="var(--primary)"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+            />
+          </svg>
+        </div>
         <p className="dropzone-title">Drag &amp; drop up to 20 receipts, paste screenshot (Ctrl+V), or browse</p>
         <p className="dropzone-subtitle">
           Photos are EXIF-corrected and compressed cleanly before uploading to S3

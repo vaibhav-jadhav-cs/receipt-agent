@@ -5,11 +5,34 @@ import {
   uploadFileToS3,
 } from "../api/client";
 import UploadDropzone from "../components/UploadDropzone";
+import Icon from "../components/Icon";
+import PageHeader from "../components/PageHeader";
+import ShopAvatar from "../components/ShopAvatar";
 import {
   createUploadQueueManager,
   MAX_BATCH_FILES,
   UPLOAD_STATES,
 } from "../utils/uploadQueue";
+
+const UPLOAD_STEPS = ["Upload", "Extract", "Verify", "Done"];
+
+function getStepIndex(state) {
+  switch (state) {
+    case UPLOAD_STATES.QUEUED:
+    case UPLOAD_STATES.COMPRESSING:
+    case UPLOAD_STATES.HASHING:
+    case UPLOAD_STATES.REQUESTING_URL:
+    case UPLOAD_STATES.UPLOADING:
+      return 0;
+    case UPLOAD_STATES.UPLOADED:
+    case UPLOAD_STATES.PROCESSING:
+      return 1;
+    case UPLOAD_STATES.DONE:
+      return 3;
+    default:
+      return 0;
+  }
+}
 
 function formatBytes(bytes) {
   if (!bytes || bytes < 1024) return `${bytes || 0} B`;
@@ -261,14 +284,41 @@ export default function Upload({ onUploadComplete, onOpenReceipt, onOpenExpense 
 
                 <div>
                   <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+                    <ShopAvatar name={item.fileName} size="sm" />
                     <strong>{item.fileName}</strong>
                     <span className={`badge ${badge.cls}`}>{badge.text}</span>
+                    {item.state === UPLOAD_STATES.DONE && (
+                      <span className="upload-check-pop" aria-label="Upload and processing complete">
+                        <Icon name="check" size={14} />
+                      </span>
+                    )}
                     {item.rotationDegrees !== 0 && (
                       <span className="muted" style={{ fontSize: "0.78rem" }}>
                         Rotated {item.rotationDegrees}&deg;
                       </span>
                     )}
                   </div>
+
+                  {![UPLOAD_STATES.FAILED, UPLOAD_STATES.CANCELLED, UPLOAD_STATES.DUPLICATE].includes(item.state) && (
+                    <div className="upload-stepper" aria-label={`Pipeline progress for ${item.fileName}`}>
+                      {UPLOAD_STEPS.map((stepLabel, idx) => {
+                        const activeIdx = getStepIndex(item.state);
+                        const isDone = item.state === UPLOAD_STATES.DONE || idx < activeIdx;
+                        const isCurrent = item.state !== UPLOAD_STATES.DONE && idx === activeIdx;
+                        return (
+                          <span
+                            key={stepLabel}
+                            className={`upload-step ${isDone ? "upload-step-done" : ""} ${
+                              isCurrent ? "upload-step-active" : ""
+                            }`}
+                          >
+                            <span className="upload-step-dot" aria-hidden="true" />
+                            <span>{stepLabel}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   <div className="muted" style={{ fontSize: "0.82rem", marginTop: "0.2rem" }}>
                     Size: {formatBytes(item.originalSize)}
