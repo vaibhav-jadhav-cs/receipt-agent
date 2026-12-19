@@ -7,6 +7,8 @@ import {
   signIn,
   signUp,
 } from "aws-amplify/auth";
+import Icon from "../components/Icon";
+import Logo from "../components/Logo";
 
 export default function Login({ onAuthSuccess }) {
   // "signin" | "signup" | "confirm" | "forgot_request" | "forgot_confirm"
@@ -171,8 +173,84 @@ export default function Login({ onAuthSuccess }) {
   }
 
   return (
-    <div className="auth-card card">
-      <div className="tab-row">
+    <div className="auth-split">
+      <section className="auth-brand-panel" aria-label="Receipt Agent overview">
+        <div className="auth-brand-top">
+          <Logo variant="sidebar" size={36} showTagline />
+          <h1 className="auth-brand-headline">
+            Turn messy bills into clean, audit-ready records.
+          </h1>
+          <ul className="auth-benefits">
+            <li>
+              <span className="auth-benefit-icon">
+                <Icon name="upload" size={16} />
+              </span>
+              <span>Snap a bill</span>
+            </li>
+            <li>
+              <span className="auth-benefit-icon">
+                <Icon name="sparkle" size={16} />
+              </span>
+              <span>AI extracts and checks it</span>
+            </li>
+            <li>
+              <span className="auth-benefit-icon">
+                <Icon name="check" size={16} />
+              </span>
+              <span>You stay in control</span>
+            </li>
+          </ul>
+        </div>
+
+        <div className="auth-illustration" aria-hidden="true">
+          <svg viewBox="0 0 320 140" fill="none" xmlns="http://www.w3.org/2000/svg">
+            {/* Receipt card */}
+            <path
+              d="M24 20h84a6 6 0 0 1 6 6v94l-10-6-10 6-10-6-10 6-10-6-10 6-10-6-10 6-10-6V26a6 6 0 0 1 6-6z"
+              fill="rgba(255,255,255,0.14)"
+              stroke="rgba(255,255,255,0.3)"
+              strokeWidth="1.5"
+            />
+            <rect x="38" y="38" width="44" height="6" rx="3" fill="rgba(255,255,255,0.8)" />
+            <rect x="38" y="54" width="60" height="4" rx="2" fill="rgba(255,255,255,0.45)" />
+            <rect x="38" y="66" width="52" height="4" rx="2" fill="rgba(255,255,255,0.45)" />
+            <rect x="38" y="78" width="56" height="4" rx="2" fill="rgba(255,255,255,0.45)" />
+            <rect x="38" y="96" width="38" height="6" rx="3" fill="#14B8A6" />
+
+            {/* Arrow */}
+            <path
+              d="M132 70h34m-8-8l8 8-8 8"
+              stroke="#A5B4FC"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+
+            {/* Structured data card */}
+            <rect
+              x="182"
+              y="22"
+              width="116"
+              height="96"
+              rx="12"
+              fill="rgba(15,18,40,0.72)"
+              stroke="rgba(165,180,252,0.45)"
+              strokeWidth="1.5"
+            />
+            <rect x="196" y="36" width="22" height="22" rx="6" fill="#6366F1" />
+            <rect x="226" y="38" width="56" height="6" rx="3" fill="#FFFFFF" opacity="0.9" />
+            <rect x="226" y="49" width="36" height="4" rx="2" fill="#C7CBE0" opacity="0.7" />
+            <rect x="196" y="72" width="44" height="10" rx="5" fill="rgba(20,184,166,0.22)" />
+            <rect x="204" y="75" width="28" height="4" rx="2" fill="#2DD4BF" />
+            <rect x="196" y="92" width="86" height="12" rx="6" fill="rgba(255,255,255,0.1)" />
+            <rect x="204" y="96" width="48" height="4" rx="2" fill="#FFFFFF" opacity="0.85" />
+          </svg>
+        </div>
+      </section>
+
+      <div className="auth-form-panel">
+        <div className="auth-card card">
+          <div className="tab-row">
         <button
           type="button"
           className={`tab-btn ${mode === "signin" ? "tab-btn-active" : ""}`}
@@ -408,6 +486,8 @@ export default function Login({ onAuthSuccess }) {
           </div>
         </form>
       )}
+        </div>
+      </div>
     </div>
   );
 }

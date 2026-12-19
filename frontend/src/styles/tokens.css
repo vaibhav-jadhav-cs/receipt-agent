@@ -34,9 +34,9 @@
   --content-max-width: 1200px;
 
   /* Light Theme Palette */
-  --bg: #F6F7FB;
+  --bg: #F5F6FA;
   --surface: #FFFFFF;
-  --surface-subtle: #F9FAFB;
+  --surface-subtle: #F8F9FC;
   --border: #E5E7EB;
   --border-strong: #D1D5DB;
   --text: #111827;
@@ -45,7 +45,21 @@
   --primary: #4F46E5;
   --primary-hover: #4338CA;
   --primary-soft: #EEF2FF;
+  --primary-gradient: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
   --on-primary: #FFFFFF;
+
+  --teal: #14B8A6;
+  --teal-soft: rgba(20, 184, 166, 0.14);
+  --teal-text: #0F766E;
+
+  /* Dark Navy Sidebar */
+  --sidebar-bg: #0F1228;
+  --sidebar-surface: rgba(255, 255, 255, 0.06);
+  --sidebar-border: rgba(255, 255, 255, 0.08);
+  --sidebar-text: #C7CBE0;
+  --sidebar-muted: #8E95B3;
+  --sidebar-active-bg: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+  --sidebar-active-text: #FFFFFF;
 
   --success: #15803D;
   --success-bg: #DCFCE7;
@@ -73,25 +87,96 @@
   --chart-grid: #E5E7EB;
 
   /* Elevation */
-  --shadow-card: 0 1px 3px rgba(17, 24, 39, 0.06), 0 1px 2px rgba(17, 24, 39, 0.04);
+  --shadow-card: 0 1px 3px rgba(15, 18, 40, 0.05), 0 1px 2px rgba(15, 18, 40, 0.04);
+  --shadow-lift: 0 8px 24px rgba(15, 18, 40, 0.08), 0 2px 6px rgba(15, 18, 40, 0.04);
   --shadow-modal: 0 20px 40px rgba(15, 23, 42, 0.18);
   --backdrop: rgba(15, 23, 42, 0.45);
 }
 
+:root[data-theme="dark"] {
+  --bg: #0B0E1A;
+  --surface: #15192B;
+  --surface-subtle: #1D2238;
+  --border: #282F4D;
+  --border-strong: #384166;
+  --text: #E5E7EB;
+  --muted: #9AA3B2;
+
+  --primary: #818CF8;
+  --primary-hover: #6366F1;
+  --primary-soft: rgba(129, 140, 248, 0.16);
+  --primary-gradient: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+  --on-primary: #FFFFFF;
+
+  --teal: #2DD4BF;
+  --teal-soft: rgba(45, 212, 191, 0.16);
+  --teal-text: #5EEAD4;
+
+  --sidebar-bg: #080A16;
+  --sidebar-surface: rgba(255, 255, 255, 0.06);
+  --sidebar-border: rgba(255, 255, 255, 0.08);
+  --sidebar-text: #C7CBE0;
+  --sidebar-muted: #8E95B3;
+  --sidebar-active-bg: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+  --sidebar-active-text: #FFFFFF;
+
+  --success: #4ADE80;
+  --success-bg: rgba(21, 128, 61, 0.24);
+  --success-border: rgba(74, 222, 128, 0.35);
+
+  --warning: #FBBF24;
+  --warning-bg: rgba(180, 83, 9, 0.24);
+  --warning-border: rgba(251, 191, 36, 0.38);
+
+  --danger: #F87171;
+  --danger-bg: rgba(185, 28, 28, 0.26);
+  --danger-border: rgba(248, 113, 113, 0.4);
+
+  --info: #60A5FA;
+  --info-bg: rgba(29, 78, 216, 0.25);
+  --info-border: rgba(96, 165, 250, 0.38);
+
+  --chart-1: #818CF8;
+  --chart-2: #22D3EE;
+  --chart-3: #FBBF24;
+  --chart-4: #F472B6;
+  --chart-5: #4ADE80;
+  --chart-6: #A78BFA;
+  --chart-grid: #282F4D;
+
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-lift: 0 10px 28px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 24px 48px rgba(0, 0, 0, 0.55);
+  --backdrop: rgba(5, 7, 15, 0.68);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0F1220;
-    --surface: #171B2D;
-    --surface-subtle: #1E243B;
-    --border: #2A3050;
-    --border-strong: #3A426B;
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
+    --bg: #0B0E1A;
+    --surface: #15192B;
+    --surface-subtle: #1D2238;
+    --border: #282F4D;
+    --border-strong: #384166;
     --text: #E5E7EB;
     --muted: #9AA3B2;
 
     --primary: #818CF8;
     --primary-hover: #6366F1;
     --primary-soft: rgba(129, 140, 248, 0.16);
-    --on-primary: #0F1220;
+    --primary-gradient: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+    --on-primary: #FFFFFF;
+
+    --teal: #2DD4BF;
+    --teal-soft: rgba(45, 212, 191, 0.16);
+    --teal-text: #5EEAD4;
+
+    --sidebar-bg: #080A16;
+    --sidebar-surface: rgba(255, 255, 255, 0.06);
+    --sidebar-border: rgba(255, 255, 255, 0.08);
+    --sidebar-text: #C7CBE0;
+    --sidebar-muted: #8E95B3;
+    --sidebar-active-bg: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+    --sidebar-active-text: #FFFFFF;
 
     --success: #4ADE80;
     --success-bg: rgba(21, 128, 61, 0.24);
@@ -115,9 +200,10 @@
     --chart-4: #F472B6;
     --chart-5: #4ADE80;
     --chart-6: #A78BFA;
-    --chart-grid: #2A3050;
+    --chart-grid: #282F4D;
 
     --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.32);
+    --shadow-lift: 0 10px 28px rgba(0, 0, 0, 0.45);
     --shadow-modal: 0 24px 48px rgba(0, 0, 0, 0.55);
     --backdrop: rgba(5, 7, 15, 0.68);
   }

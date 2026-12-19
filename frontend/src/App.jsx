@@ -198,7 +198,9 @@ export default function App() {
     <AppShell
       user={user}
       activePage={activePage}
+      pageTitle={PAGE_TITLES[activePage] || "Expenses"}
       onNavigate={handleNavigate}
+      onSearchExpenses={(q) => openFilteredExpenses(q ? { q } : {})}
       onSignOut={handleSignOut}
       needsReviewCount={needsReviewCount}
       activeInsightsCount={activeInsightsCount}

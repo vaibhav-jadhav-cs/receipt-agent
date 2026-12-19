@@ -1,94 +1,140 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import Icon from "./Icon";
+import Logo from "./Logo";
 
 const NAV_GROUPS = [
   {
     label: "Overview",
     items: [
-      { id: "dashboard", label: "Dashboard" },
-      { id: "insights", label: "Insights" },
+      { id: "dashboard", label: "Dashboard", icon: "dashboard" },
+      { id: "insights", label: "Insights", icon: "insights" },
     ],
   },
   {
     label: "Expenses",
     items: [
-      { id: "upload", label: "Upload" },
-      { id: "receipts", label: "Receipts", activeMatch: ["receipts", "receiptDetail"] },
-      { id: "reviewQueue", label: "Review", activeMatch: ["reviewQueue", "expenseReview"] },
-      { id: "expenses", label: "Expenses" },
+      { id: "upload", label: "Upload", icon: "upload" },
+      { id: "receipts", label: "Receipts", icon: "receipts", activeMatch: ["receipts", "receiptDetail"] },
+      { id: "reviewQueue", label: "Review", icon: "review", activeMatch: ["reviewQueue", "expenseReview"] },
+      { id: "expenses", label: "Expenses", icon: "expenses" },
     ],
   },
   {
     label: "Money",
     items: [
-      { id: "budgets", label: "Budgets" },
-      { id: "subscriptions", label: "Subscriptions" },
-      { id: "prices", label: "Prices" },
-      { id: "gst", label: "GST" },
+      { id: "budgets", label: "Budgets", icon: "budgets" },
+      { id: "subscriptions", label: "Subscriptions", icon: "subscriptions" },
+      { id: "prices", label: "Prices", icon: "prices" },
+      { id: "gst", label: "GST", icon: "gst" },
     ],
   },
   {
     label: "Records",
     items: [
-      { id: "warranty", label: "Warranty" },
-      { id: "reports", label: "Reports" },
-      { id: "export", label: "Export" },
+      { id: "warranty", label: "Warranty", icon: "warranty" },
+      { id: "reports", label: "Reports", icon: "reports" },
+      { id: "export", label: "Export", icon: "export" },
     ],
   },
   {
     label: "Assistant",
-    items: [{ id: "chat", label: "Chat" }],
+    items: [{ id: "chat", label: "Chat", icon: "chat" }],
   },
 ];
 
-function BrandWordmark() {
-  return (
-    <span className="sidebar-brand">
-      <svg
-        className="sidebar-logo"
-        viewBox="0 0 28 28"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        aria-hidden="true"
-      >
-        <rect x="2" y="2" width="24" height="24" rx="6" fill="currentColor" fillOpacity="0.12" />
-        <path
-          d="M8 7h12v14l-2-1.5L16 21l-2-1.5L12 21l-2-1.5L8 21V7Z"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          strokeLinejoin="round"
-        />
-        <path d="M11 11h6M11 14.5h4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-      </svg>
-      <span>Receipt Agent</span>
-    </span>
-  );
+const THEME_STORAGE_KEY = "ra_theme";
+
+function readStoredTheme() {
+  try {
+    const val = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (val === "light" || val === "dark" || val === "system") return val;
+  } catch {
+    // Ignore storage errors (private browsing, sandbox)
+  }
+  return "system";
+}
+
+function applyTheme(theme) {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (theme === "light" || theme === "dark") {
+    root.setAttribute("data-theme", theme);
+  } else {
+    root.removeAttribute("data-theme");
+  }
+}
+
+function getUserInitial(email) {
+  const str = String(email || "").trim();
+  if (!str) return "U";
+  return Array.from(str)[0].toUpperCase();
 }
 
 export default function AppShell({
   user,
   activePage,
+  pageTitle = "Dashboard",
   onNavigate,
+  onSearchExpenses,
   onSignOut,
   needsReviewCount = 0,
   activeInsightsCount = 0,
   children,
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [theme, setTheme] = useState(readStoredTheme);
+  const menuRef = useRef(null);
+
+  useEffect(() => {
+    applyTheme(theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
 
   useEffect(() => {
     setDrawerOpen(false);
+    setMenuOpen(false);
   }, [activePage]);
 
   useEffect(() => {
-    if (!drawerOpen) return undefined;
+    if (!drawerOpen && !menuOpen && !howItWorksOpen) return undefined;
     function handleKeyDown(event) {
       if (event.key === "Escape") {
         setDrawerOpen(false);
+        setMenuOpen(false);
+        setHowItWorksOpen(false);
       }
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [drawerOpen]);
+  }, [drawerOpen, menuOpen, howItWorksOpen]);
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    function handleClickOutside(event) {
+      if (menuRef.current && !menuRef.current.contains(event.target)) {
+        setMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [menuOpen]);
+
+  function handleSearchSubmit(event) {
+    event.preventDefault();
+    const trimmed = searchQuery.trim();
+    if (onSearchExpenses) {
+      onSearchExpenses(trimmed);
+    } else {
+      onNavigate("expenses");
+    }
+  }
 
   if (!user) {
     return (
@@ -96,41 +142,20 @@ export default function AppShell({
         <a href="#main-content" className="skip-link">
           Skip to content
         </a>
-        <header className="mobile-topbar" style={{ display: "flex" }}>
-          <BrandWordmark />
-        </header>
-        <main id="main-content" className="container">
+        <main id="main-content" className="auth-main">
           {children}
         </main>
       </div>
     );
   }
 
+  const userInitial = getUserInitial(user.email);
+
   return (
     <div className="app-shell">
       <a href="#main-content" className="skip-link">
         Skip to content
       </a>
-
-      <header className="mobile-topbar">
-        <BrandWordmark />
-        <button
-          type="button"
-          className="mobile-menu-btn"
-          aria-label={drawerOpen ? "Close navigation menu" : "Open navigation menu"}
-          aria-expanded={drawerOpen}
-          onClick={() => setDrawerOpen((prev) => !prev)}
-        >
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path
-              d="M3 5h14M3 10h14M3 15h14"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-            />
-          </svg>
-        </button>
-      </header>
 
       <div
         className={`sidebar-backdrop ${drawerOpen ? "sidebar-backdrop-open" : ""}`}
@@ -140,8 +165,10 @@ export default function AppShell({
 
       <div className="app-layout">
         <aside className={`sidebar ${drawerOpen ? "sidebar-open" : ""}`} aria-label="Sidebar">
-          <div>
-            <BrandWordmark />
+          <div className="sidebar-top">
+            <div className="sidebar-brand-wrap">
+              <Logo variant="sidebar" showTagline />
+            </div>
             <nav className="sidebar-nav" aria-label="Primary navigation">
               {NAV_GROUPS.map((group) => (
                 <div key={group.label} className="sidebar-group">
@@ -161,7 +188,10 @@ export default function AppShell({
                           setDrawerOpen(false);
                         }}
                       >
-                        <span>{item.label}</span>
+                        <span className="nav-btn-left">
+                          <Icon name={item.icon} size={17} className="nav-btn-icon" />
+                          <span>{item.label}</span>
+                        </span>
                         {item.id === "insights" && activeInsightsCount > 0 && (
                           <span
                             className="nav-count nav-count-amber"
@@ -196,23 +226,204 @@ export default function AppShell({
                 setDrawerOpen(false);
               }}
             >
-              Settings
+              <span className="nav-btn-left">
+                <Icon name="settings" size={17} className="nav-btn-icon" />
+                <span>Settings</span>
+              </span>
             </button>
             <span className="user-pill" title={user.email}>
               {user.email}
             </span>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onSignOut}>
+            <button type="button" className="btn btn-sidebar-signout btn-sm" onClick={onSignOut}>
               Sign Out
             </button>
           </div>
         </aside>
 
         <div className="main-area">
+          <header className="topbar">
+            <div className="topbar-left">
+              <button
+                type="button"
+                className="mobile-menu-btn"
+                aria-label={drawerOpen ? "Close navigation menu" : "Open navigation menu"}
+                aria-expanded={drawerOpen}
+                onClick={() => setDrawerOpen((prev) => !prev)}
+              >
+                <Icon name="menu" size={20} />
+              </button>
+              <span className="topbar-title">{pageTitle}</span>
+            </div>
+
+            <div className="topbar-right">
+              <form className="topbar-search" onSubmit={handleSearchSubmit} role="search">
+                <Icon name="search" size={16} className="topbar-search-icon" />
+                <input
+                  type="search"
+                  className="topbar-search-input"
+                  aria-label="Search expenses"
+                  placeholder="Search bills, vendors, tags..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+              </form>
+
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                aria-label={`Insights notifications${activeInsightsCount > 0 ? ` (${activeInsightsCount})` : ""}`}
+                onClick={() => onNavigate("insights")}
+                title="Insights"
+              >
+                <Icon name="bell" size={18} />
+                {activeInsightsCount > 0 && (
+                  <span className="topbar-bell-badge" aria-hidden="true">
+                    {activeInsightsCount > 9 ? "9+" : activeInsightsCount}
+                  </span>
+                )}
+              </button>
+
+              <div className="account-menu-wrap" ref={menuRef}>
+                <button
+                  type="button"
+                  className="topbar-avatar-btn"
+                  aria-label="Account menu"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  onClick={() => setMenuOpen((prev) => !prev)}
+                >
+                  {userInitial}
+                </button>
+
+                {menuOpen && (
+                  <div className="account-dropdown" role="menu">
+                    <div className="account-dropdown-header">
+                      <span className="account-dropdown-email" title={user.email}>
+                        {user.email}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="account-dropdown-item"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onNavigate("settings");
+                      }}
+                    >
+                      <Icon name="settings" size={16} />
+                      <span>Settings</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="account-dropdown-item"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setHowItWorksOpen(true);
+                      }}
+                    >
+                      <Icon name="info" size={16} />
+                      <span>How it works</span>
+                    </button>
+
+                    <div className="account-dropdown-section">
+                      <span className="account-dropdown-label">Appearance</span>
+                      <div className="theme-toggle-group" role="group" aria-label="Appearance">
+                        {["light", "dark", "system"].map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            className={`theme-toggle-btn ${theme === opt ? "theme-toggle-btn-active" : ""}`}
+                            aria-pressed={theme === opt}
+                            onClick={() => setTheme(opt)}
+                          >
+                            {opt.charAt(0).toUpperCase() + opt.slice(1)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="account-dropdown-divider" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="account-dropdown-item account-dropdown-danger"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSignOut();
+                      }}
+                    >
+                      <span>Sign Out</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </header>
+
           <main id="main-content" className="container">
             {children}
           </main>
         </div>
       </div>
+
+      {howItWorksOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="how-it-works-title"
+          onClick={() => setHowItWorksOpen(false)}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 id="how-it-works-title" style={{ margin: 0 }}>
+                How Receipt Agent Works
+              </h2>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setHowItWorksOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="how-steps-list">
+              <div className="how-step">
+                <span className="how-step-num">1</span>
+                <div>
+                  <strong>Snap a bill</strong>
+                  <p className="muted" style={{ margin: "2px 0 0" }}>
+                    Drop photos or PDFs of receipts. Client-side compression keeps uploads fast.
+                  </p>
+                </div>
+              </div>
+              <div className="how-step">
+                <span className="how-step-num">2</span>
+                <div>
+                  <strong>AI extracts and checks it</strong>
+                  <p className="muted" style={{ margin: "2px 0 0" }}>
+                    Textract, vision fallback, deterministic GST checks, and category rules run automatically.
+                  </p>
+                </div>
+              </div>
+              <div className="how-step">
+                <span className="how-step-num">3</span>
+                <div>
+                  <strong>You stay in control</strong>
+                  <p className="muted" style={{ margin: "2px 0 0" }}>
+                    Low-confidence or flagged items land in Review; track budgets, warranties, and export anytime.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
