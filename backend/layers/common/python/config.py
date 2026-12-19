@@ -124,6 +124,8 @@ DIGEST_ALERT_TYPES: tuple[str, ...] = (
     "BUDGET_EXCEEDED",
     "POSSIBLE_DUPLICATE_PAYMENT",
     "PRICE_INCREASE",
+    "SUBSCRIPTION_STILL_CHARGING",
+    "SUBSCRIPTION_PRICE_CHANGE",
 )
 DEFAULT_ALERT_PRICE_INCREASE_MIN_INR: Decimal = Decimal("10.00")
 MONTHLY_SEND_RATE_LIMIT_PER_DAY: int = 3
@@ -162,6 +164,7 @@ USER_DATA_TABLE_REGISTRY: tuple[dict[str, str], ...] = (
     {"envVar": "PRICE_OBSERVATIONS_TABLE", "logicalName": "PriceObservations", "pk": "userId", "sk": "obsKey"},
     {"envVar": "MONTHLY_SUMMARIES_TABLE", "logicalName": "MonthlySummaries", "pk": "userId", "sk": "month"},
     {"envVar": "EXPORT_JOBS_TABLE", "logicalName": "ExportJobs", "pk": "userId", "sk": "jobId"},
+    {"envVar": "SUBSCRIPTIONS_TABLE", "logicalName": "Subscriptions", "pk": "userId", "sk": "subscriptionId"},
 )
 
 # Feature 10: Async Jobs, Accountant Pack, Subscription Manager, Privacy & Hardening
@@ -175,6 +178,9 @@ DEFAULT_EXPORT_MAX_ZIP_MB: int = 200
 DEFAULT_PACKS_PER_USER_PER_DAY: int = 5
 DEFAULT_DATA_EXPORTS_PER_USER_PER_DAY: int = 2
 ACCOUNT_DELETION_VERIFICATION_WAIT_SECONDS: int = 90
+DEFAULT_SUBSCRIPTION_CANCEL_GRACE_DAYS: int = 5
+SUBSCRIPTION_CADENCES: tuple[str, ...] = ("WEEKLY", "MONTHLY", "QUARTERLY", "YEARLY")
+SUBSCRIPTION_STATUSES: tuple[str, ...] = ("ACTIVE", "CANCELLED", "IGNORED")
 
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
 SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")
@@ -692,3 +698,20 @@ def get_data_exports_per_user_per_day() -> int:
         return max(1, int(raw))
     except ValueError:
         return DEFAULT_DATA_EXPORTS_PER_USER_PER_DAY
+
+
+def get_subscriptions_table_name() -> str:
+    table_name = os.environ.get("SUBSCRIPTIONS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("SUBSCRIPTIONS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_subscription_cancel_grace_days() -> int:
+    raw = os.environ.get(
+        "SUBSCRIPTION_CANCEL_GRACE_DAYS", str(DEFAULT_SUBSCRIPTION_CANCEL_GRACE_DAYS)
+    ).strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_SUBSCRIPTION_CANCEL_GRACE_DAYS

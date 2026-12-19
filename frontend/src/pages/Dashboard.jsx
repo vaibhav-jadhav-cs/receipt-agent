@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getAnalyticsSummary, getBudgetStatus, getPriceItems, getWarrantySummary } from "../api/client";
+import {
+  getAnalyticsSummary,
+  getBudgetStatus,
+  getPriceItems,
+  getSubscriptionsSummary,
+  getWarrantySummary,
+} from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
 
 function istTodayParts() {
@@ -70,6 +76,7 @@ export default function Dashboard({
   onOpenBudgets,
   onOpenWarranty,
   onOpenPrices,
+  onOpenSubscriptions,
 }) {
   const initialRange = useMemo(() => getPresetDates("this_month"), []);
   const [preset, setPreset] = useState("this_month");
@@ -81,6 +88,7 @@ export default function Dashboard({
   const [budgetStatus, setBudgetStatus] = useState(null);
   const [warrantySummary, setWarrantySummary] = useState(null);
   const [priceItems, setPriceItems] = useState([]);
+  const [subsSummary, setSubsSummary] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -88,7 +96,7 @@ export default function Dashboard({
     setLoading(true);
     setError("");
     try {
-      const [data, bStatus, wSummary, pData] = await Promise.all([
+      const [data, bStatus, wSummary, pData, sSummary] = await Promise.all([
         getAnalyticsSummary({
           from: fromDate,
           to: toDate,
@@ -97,11 +105,13 @@ export default function Dashboard({
         getBudgetStatus().catch(() => null),
         getWarrantySummary().catch(() => null),
         getPriceItems({ limit: 50 }).catch(() => null),
+        getSubscriptionsSummary().catch(() => null),
       ]);
       setSummary(data);
       if (bStatus) setBudgetStatus(bStatus);
       if (wSummary) setWarrantySummary(wSummary);
       if (pData && Array.isArray(pData.items)) setPriceItems(pData.items);
+      if (sSummary) setSubsSummary(sSummary);
     } catch (err) {
       setError(err.message || "Failed to load analytics summary.");
     } finally {
@@ -519,6 +529,36 @@ export default function Dashboard({
               </div>
             );
           })()}
+
+          {subsSummary && subsSummary.activeCount > 0 && (
+            <div className="insight-card" style={{ marginBottom: "1rem" }}>
+              <div className="section-header" style={{ marginBottom: "0.45rem" }}>
+                <h3 style={{ margin: 0, fontSize: "1rem" }}>
+                  Recurring spend ({subsSummary.activeCount} active subscription{subsSummary.activeCount === 1 ? "" : "s"})
+                </h3>
+                {typeof onOpenSubscriptions === "function" && (
+                  <button type="button" className="link-btn" onClick={onOpenSubscriptions}>
+                    Manage Subscriptions &rarr;
+                  </button>
+                )}
+              </div>
+              <div className="button-row" style={{ flexWrap: "wrap", gap: "1rem" }}>
+                {(subsSummary.currencies || []).map((c) => (
+                  <span key={c.currency}>
+                    <strong>
+                      {c.currency} {c.monthlyCommittedTotal}/mo
+                    </strong>{" "}
+                    ({c.currency} {c.yearlyTotal}/yr)
+                  </span>
+                ))}
+                {subsSummary.upcomingCount > 0 && (
+                  <span className="muted" style={{ margin: 0 }}>
+                    · {subsSummary.upcomingCount} renewing in next 30 days
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {summary.expenseCount === 0 ? (
             <div className="alert alert-info">

@@ -19,6 +19,7 @@ import Budgets from "./pages/Budgets";
 import Warranty from "./pages/Warranty";
 import PriceWatch from "./pages/PriceWatch";
 import Reports from "./pages/Reports";
+import Subscriptions from "./pages/Subscriptions";
 
 function resolveInitialPage() {
   if (typeof window === "undefined") return "dashboard";
@@ -199,6 +200,13 @@ export default function App() {
               </button>
               <button
                 type="button"
+                className={`nav-btn ${activePage === "subscriptions" ? "nav-btn-active" : ""}`}
+                onClick={() => setActivePage("subscriptions")}
+              >
+                Subscriptions
+              </button>
+              <button
+                type="button"
                 className={`nav-btn ${activePage === "reports" ? "nav-btn-active" : ""}`}
                 onClick={() => setActivePage("reports")}
               >
@@ -309,6 +317,7 @@ export default function App() {
             onOpenBudgets={() => setActivePage("budgets")}
             onOpenWarranty={() => setActivePage("warranty")}
             onOpenPrices={() => setActivePage("prices")}
+            onOpenSubscriptions={() => setActivePage("subscriptions")}
           />
         ) : activePage === "budgets" ? (
           <Budgets onOpenReviewQueue={() => setActivePage("reviewQueue")} />
@@ -316,6 +325,8 @@ export default function App() {
           <Warranty onOpenExpense={openExpenseReview} />
         ) : activePage === "prices" ? (
           <PriceWatch onOpenExpense={openExpenseReview} />
+        ) : activePage === "subscriptions" ? (
+          <Subscriptions onOpenExpense={openExpenseReview} />
         ) : activePage === "reports" ? (
           <Reports onOpenExport={() => setActivePage("export")} />
         ) : activePage === "gst" ? (

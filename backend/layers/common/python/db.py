@@ -2936,3 +2936,142 @@ def complete_export_job(
         ReturnValues="ALL_NEW",
     )
     return serialize_dynamodb_item(resp["Attributes"])
+
+
+# ---------------------------------------------------------------------------
+# Feature 10 Part B: Subscriptions CRUD & refresh rate limit
+# ---------------------------------------------------------------------------
+
+
+def increment_subscriptions_refresh_counter(
+    table_name: str,
+    user_id: str,
+    utc_hour_str: str,
+    *,
+    max_per_hour: int = 10,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment per-hour /subscriptions/refresh counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"SUBS_REFRESH#{utc_hour_str}",
+        "subsRefreshCount",
+        max_per_hour,
+        ttl_epoch,
+    )
+
+
+def query_user_subscriptions(
+    table_name: str,
+    user_id: str,
+    *,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """Paginated query of all Subscriptions belonging strictly to `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("userId").eq(user_id)}
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    serialized = [serialize_dynamodb_item(it) for it in items]
+    if status:
+        target = status.strip().upper()
+        serialized = [s for s in serialized if str(s.get("status") or "").upper() == target]
+    serialized.sort(
+        key=lambda s: (
+            0 if str(s.get("status") or "").upper() == "ACTIVE" else 1,
+            str(s.get("nextExpectedDate") or "9999-12-31"),
+            str(s.get("displayName") or "").lower(),
+        )
+    )
+    return serialized
+
+
+def get_subscription(
+    table_name: str,
+    user_id: str,
+    subscription_id: str,
+) -> dict[str, Any] | None:
+    table = get_dynamodb_resource().Table(table_name)
+    resp = table.get_item(Key={"userId": user_id, "subscriptionId": subscription_id})
+    item = resp.get("Item")
+    return serialize_dynamodb_item(item) if item else None
+
+
+def upsert_subscription(table_name: str, sub_item: dict[str, Any]) -> dict[str, Any]:
+    """Create or update a Subscription record safely preserving userId & incremented version."""
+    table = get_dynamodb_resource().Table(table_name)
+    sanitized = sanitize_for_dynamodb(sub_item)
+    sanitized.setdefault("version", 1)
+    table.put_item(Item=sanitized)
+    return serialize_dynamodb_item(sanitized)
+
+
+def update_subscription_optimistic(
+    table_name: str,
+    user_id: str,
+    subscription_id: str,
+    updates: dict[str, Any],
+    *,
+    expected_version: int,
+) -> dict[str, Any] | None:
+    """Update user-editable Subscription fields using optimistic locking (`version`)."""
+    table = get_dynamodb_resource().Table(table_name)
+    set_clauses = ["version = :next_v", "userEdited = :true"]
+    names: dict[str, str] = {}
+    values: dict[str, Any] = {
+        ":expected_v": int(expected_version),
+        ":next_v": int(expected_version) + 1,
+        ":true": True,
+    }
+    for idx, (k, v) in enumerate(updates.items()):
+        if k == "status":
+            names["#st"] = "status"
+            attr_expr = "#st"
+        else:
+            attr_expr = k
+        ph = f":u_{idx}"
+        set_clauses.append(f"{attr_expr} = {ph}")
+        values[ph] = sanitize_for_dynamodb(v)
+
+    update_kwargs: dict[str, Any] = {
+        "Key": {"userId": user_id, "subscriptionId": subscription_id},
+        "UpdateExpression": "SET " + ", ".join(set_clauses),
+        "ConditionExpression": "attribute_exists(subscriptionId) AND version = :expected_v",
+        "ExpressionAttributeValues": values,
+        "ReturnValues": "ALL_NEW",
+    }
+    if names:
+        update_kwargs["ExpressionAttributeNames"] = names
+
+    try:
+        resp = table.update_item(**update_kwargs)
+        return serialize_dynamodb_item(resp["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            existing = get_subscription(table_name, user_id, subscription_id)
+            if existing is None:
+                return None
+            raise ConflictError("Subscription was updated concurrently. Please reload and retry.") from exc
+        raise
+
+
+def delete_subscription(table_name: str, user_id: str, subscription_id: str) -> bool:
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.delete_item(
+            Key={"userId": user_id, "subscriptionId": subscription_id},
+            ConditionExpression="attribute_exists(subscriptionId)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise

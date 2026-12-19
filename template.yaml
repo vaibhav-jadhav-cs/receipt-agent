@@ -188,6 +188,12 @@ Parameters:
     MaxValue: 10240
     Description: Ephemeral /tmp disk size (MB) allocated to the async Export/Privacy job worker Lambda.
 
+  SubscriptionCancelGraceDays:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    Description: Grace period in days after cancelledOn before flagging SUBSCRIPTION_STILL_CHARGING.
+
   SenderEmail:
     Type: String
     Default: ""
@@ -687,6 +693,24 @@ Resources:
         - AttributeName: userId
           KeyType: HASH
         - AttributeName: jobId
+          KeyType: RANGE
+
+  SubscriptionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-subscriptions"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: subscriptionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: subscriptionId
           KeyType: RANGE
 
   # ---------------------------------------------------------------------------
@@ -1962,6 +1986,8 @@ Resources:
           PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
           PRICE_INCREASE_PERCENT: !Ref PriceIncreasePercent
           PRICE_INCREASE_MIN_INR: !Ref PriceIncreaseMinInr
+          SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
+          SUBSCRIPTION_CANCEL_GRACE_DAYS: !Ref SubscriptionCancelGraceDays
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1997,6 +2023,13 @@ Resources:
               Resource:
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+            - Sid: AllowManageSubscriptionsForInsights
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt SubscriptionsTable.Arn
       Events:
         GetInsights:
           Type: HttpApi
@@ -2022,6 +2055,89 @@ Resources:
             Schedule: "cron(30 18 * * ? *)"
             Description: Run deterministic insights detector nightly at 00:00 Asia/Kolkata.
             Enabled: true
+
+  SubscriptionsApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-subscriptions-api"
+      CodeUri: backend/functions/subscriptions_api/
+      Timeout: 25
+      MemorySize: 256
+      Description: Subscription detection refresh, manual add, cancel/ignore/reactivate, and summary.
+      Environment:
+        Variables:
+          SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          INSIGHTS_TABLE: !Ref InsightsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          SUBSCRIPTION_CANCEL_GRACE_DAYS: !Ref SubscriptionCancelGraceDays
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowManageSubscriptions
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt SubscriptionsTable.Arn
+            - Sid: AllowReadExpensesForSubscriptions
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowUpsertSubscriptionInsights
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt InsightsTable.Arn
+            - Sid: AllowRateLimitSubscriptionsRefresh
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+      Events:
+        ListSubscriptions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /subscriptions
+            Method: GET
+        CreateSubscription:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /subscriptions
+            Method: POST
+        SubscriptionsSummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /subscriptions/summary
+            Method: GET
+        RefreshSubscriptions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /subscriptions/refresh
+            Method: POST
+        PatchSubscription:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /subscriptions/{id}
+            Method: PATCH
+        DeleteSubscription:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /subscriptions/{id}
+            Method: DELETE
 
   BudgetsApiFunction:
     Type: AWS::Serverless::Function
@@ -2751,6 +2867,10 @@ Outputs:
   ExportJobsTableName:
     Description: DynamoDB ExportJobs table name
     Value: !Ref ExportJobsTable
+
+  SubscriptionsTableName:
+    Description: DynamoDB Subscriptions table name
+    Value: !Ref SubscriptionsTable
 
   Region:
     Description: AWS deployment region

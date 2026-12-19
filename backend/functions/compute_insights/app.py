@@ -14,6 +14,7 @@ from config import (
     get_price_increase_min_absolute,
     get_price_increase_threshold_percent,
     get_spend_spike_min_amount,
+    get_subscription_cancel_grace_days,
     get_usage_counters_table_name,
 )
 from db import (
@@ -24,10 +25,13 @@ from db import (
     query_price_observations_by_user,
     query_user_budgets,
     query_user_insights,
+    query_user_subscriptions,
     scan_distinct_expense_users,
     upsert_insight_preserving_dismissed,
+    upsert_subscription,
 )
 from insights_engine import detect_insights
+from subscriptions import reconcile_user_subscriptions
 from utils import (
     error_response,
     extract_request_id,
@@ -61,8 +65,22 @@ def compute_and_store_insights_for_user(user_id: str) -> int:
         price_increase_percent=get_price_increase_threshold_percent(),
         price_increase_min_inr=get_price_increase_min_absolute(),
     )
-    insights_table = get_insights_table_name()
     now = utc_now_iso()
+    subs_table = os.environ.get("SUBSCRIPTIONS_TABLE", "").strip()
+    if subs_table:
+        existing_subs = query_user_subscriptions(subs_table, user_id)
+        upserted_subs, sub_insights = reconcile_user_subscriptions(
+            raw_expenses=expenses,
+            existing_subscriptions=existing_subs,
+            now_iso=now,
+            cancel_grace_days=get_subscription_cancel_grace_days(),
+        )
+        for sub_item in upserted_subs:
+            sub_item["userId"] = user_id
+            upsert_subscription(subs_table, sub_item)
+        detected.extend(sub_insights)
+
+    insights_table = get_insights_table_name()
     for ins in detected:
         upsert_insight_preserving_dismissed(
             insights_table,

@@ -446,6 +446,39 @@ export async function getExportJobStatus(jobId) {
   return apiFetch(`/jobs/${encodeURIComponent(jobId)}`, { method: "GET" });
 }
 
+export async function getSubscriptions({ status = "" } = {}) {
+  const qs = status && status !== "ALL" ? `?status=${encodeURIComponent(status)}` : "";
+  return apiFetch(`/subscriptions${qs}`, { method: "GET" });
+}
+
+export async function getSubscriptionsSummary() {
+  return apiFetch("/subscriptions/summary", { method: "GET" });
+}
+
+export async function createSubscription({ displayName, typicalAmount, cadence, nextExpectedDate, currency = "INR" }) {
+  return apiFetch("/subscriptions", {
+    method: "POST",
+    body: JSON.stringify({ displayName, typicalAmount, cadence, nextExpectedDate, currency }),
+  });
+}
+
+export async function patchSubscription(subscriptionId, payload) {
+  return apiFetch(`/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteSubscription(subscriptionId) {
+  return apiFetch(`/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function refreshSubscriptions() {
+  return apiFetch("/subscriptions/refresh", { method: "POST" });
+}
+
 export function uploadFileToS3(uploadUrl, file, onProgress, { signal, contentType } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
