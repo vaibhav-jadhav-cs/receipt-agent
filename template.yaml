@@ -136,6 +136,33 @@ Parameters:
     Default: "10.00"
     Description: Minimum rupee impact required for a PRICE_INCREASE insight to appear in the daily email digest.
 
+  PreprocessMode:
+    Type: String
+    Default: "off"
+    AllowedValues:
+      - "off"
+      - "on"
+      - "auto"
+    Description: Server-side OCR image preprocessing mode before Textract (off, on, or auto heuristics).
+
+  MaxUploadsPerUserPerDay:
+    Type: Number
+    Default: 200
+    MinValue: 1
+    Description: Maximum number of receipt presign upload requests per user per UTC day.
+
+  PresignRatePerMinute:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Maximum number of receipt presign upload requests per user per UTC minute.
+
+  DraftTtlHours:
+    Type: Number
+    Default: 24
+    MinValue: 1
+    Description: Expiration window in hours for temporary chat-created ExpenseDrafts items.
+
   SenderEmail:
     Type: String
     Default: ""
@@ -571,6 +598,24 @@ Resources:
         - AttributeName: month
           KeyType: RANGE
 
+  ReceiptHashesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-receipt-hashes"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: sha256
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: sha256
+          KeyType: RANGE
+
   # ---------------------------------------------------------------------------
   # Authentication: Amazon Cognito User Pool & App Client (no client secret)
   # ---------------------------------------------------------------------------
@@ -675,11 +720,15 @@ Resources:
     Properties:
       FunctionName: !Sub "receipt-agent-${Environment}-presign-upload"
       CodeUri: backend/functions/presign_upload/
-      Description: Validate upload metadata, create UPLOADING record, return presigned S3 PUT URL.
+      Description: Validate upload metadata, deduplicate hashes, rate-limit, create UPLOADING record, return presigned S3 PUT URL.
       Environment:
         Variables:
           RECEIPTS_BUCKET: !Ref ReceiptsBucket
           RECEIPTS_TABLE: !Ref ReceiptsTable
+          RECEIPT_HASHES_TABLE: !Ref ReceiptHashesTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          MAX_UPLOADS_PER_USER_PER_DAY: !Ref MaxUploadsPerUserPerDay
+          PRESIGN_RATE_PER_MINUTE: !Ref PresignRatePerMinute
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -693,6 +742,17 @@ Resources:
               Action:
                 - dynamodb:PutItem
               Resource: !GetAtt ReceiptsTable.Arn
+            - Sid: AllowClaimAndLookupReceiptHashes
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+              Resource: !GetAtt ReceiptHashesTable.Arn
+            - Sid: AllowRateAndDailyUploadCounters
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
       Events:
         PresignPost:
           Type: HttpApi
@@ -706,24 +766,37 @@ Resources:
     Properties:
       FunctionName: !Sub "receipt-agent-${Environment}-list-receipts"
       CodeUri: backend/functions/list_receipts/
-      Description: Query caller receipts from DynamoDB ordered newest first.
+      Description: Query caller receipts and batch status endpoint GET /receipts/status.
       Environment:
         Variables:
           RECEIPTS_TABLE: !Ref ReceiptsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
       Policies:
         - Version: "2012-10-17"
           Statement:
-            - Sid: AllowQueryUserReceipts
+            - Sid: AllowQueryAndBatchGetUserReceipts
               Effect: Allow
               Action:
                 - dynamodb:Query
+                - dynamodb:BatchGetItem
               Resource: !GetAtt ReceiptsTable.Arn
+            - Sid: AllowBatchGetUserExpenseStatus
+              Effect: Allow
+              Action:
+                - dynamodb:BatchGetItem
+              Resource: !GetAtt ExpensesTable.Arn
       Events:
         ListGet:
           Type: HttpApi
           Properties:
             ApiId: !Ref ReceiptApi
             Path: /receipts
+            Method: GET
+        BatchStatusGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /receipts/status
             Method: GET
 
   GetReceiptFunction:
@@ -1741,6 +1814,37 @@ Resources:
   # ---------------------------------------------------------------------------
   # Extraction, Fallback, Validation & Categorisation Pipeline Lambdas
   # ---------------------------------------------------------------------------
+  PreprocessFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-preprocess"
+      CodeUri: backend/functions/preprocess/
+      Timeout: 25
+      MemorySize: 512
+      Description: Optional non-blocking OCR image preprocessing (off, on, or auto contrast/size heuristics).
+      Environment:
+        Variables:
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          PREPROCESS_MODE: !Ref PreprocessMode
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadOriginalUploadOnly
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+            - Sid: AllowWritePreprocessedUnderProcessedPrefixOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/processed/*"
+            - Sid: AllowRecordPreprocessMetadata
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ReceiptsTable.Arn
+
   ExtractTextractFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1752,11 +1856,13 @@ Resources:
       Policies:
         - Version: "2012-10-17"
           Statement:
-            - Sid: AllowReadUploadedReceipts
+            - Sid: AllowReadUploadedAndPreprocessedReceipts
               Effect: Allow
               Action:
                 - s3:GetObject
-              Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+              Resource:
+                - !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+                - !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/processed/*"
             - Sid: AllowWriteProcessedOutputs
               Effect: Allow
               Action:
@@ -2216,6 +2322,7 @@ Resources:
                 Action:
                   - lambda:InvokeFunction
                 Resource:
+                  - !GetAtt PreprocessFunction.Arn
                   - !GetAtt ExtractTextractFunction.Arn
                   - !GetAtt ExtractBedrockVisionFunction.Arn
                   - !GetAtt MergeResultsFunction.Arn
@@ -2257,6 +2364,7 @@ Resources:
       DefinitionUri: backend/statemachine/process_receipt.asl.json
       DefinitionSubstitutions:
         ReceiptsTableName: !Ref ReceiptsTable
+        PreprocessFunctionArn: !GetAtt PreprocessFunction.Arn
         ExtractTextractFunctionArn: !GetAtt ExtractTextractFunction.Arn
         ExtractBedrockVisionFunctionArn: !GetAtt ExtractBedrockVisionFunction.Arn
         MergeResultsFunctionArn: !GetAtt MergeResultsFunction.Arn
@@ -2321,6 +2429,10 @@ Outputs:
   MonthlySummariesTableName:
     Description: DynamoDB MonthlySummaries table name
     Value: !Ref MonthlySummariesTable
+
+  ReceiptHashesTableName:
+    Description: DynamoDB ReceiptHashes table name
+    Value: !Ref ReceiptHashesTable
 
   Region:
     Description: AWS deployment region

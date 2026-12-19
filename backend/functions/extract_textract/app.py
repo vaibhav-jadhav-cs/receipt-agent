@@ -36,7 +36,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     user_id = event["userId"]
     receipt_id = event["receiptId"]
     bucket = event["bucket"]
-    key = event["key"]
+    key = event.get("sourceKey") or event["key"]
 
     textract = _get_textract_client()
     s3 = _get_s3_client()

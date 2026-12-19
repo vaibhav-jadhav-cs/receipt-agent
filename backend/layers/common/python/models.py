@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any
 from urllib.parse import unquote_plus
 
 from config import ALLOWED_CONTENT_TYPES, MAX_UPLOAD_SIZE_BYTES, ReceiptStatus
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class ValidationError(ValueError):
@@ -25,6 +28,8 @@ class PresignRequest:
     content_type: str
     file_size: int
     file_name: str | None = None
+    content_hash: str | None = None
+    force: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +45,7 @@ class ReceiptRecord:
     file_size: int | None = None
     file_name: str | None = None
     uploaded_at: str | None = None
+    content_hash: str | None = None
 
     def to_dynamodb_item(self) -> dict[str, Any]:
         """Serialize into a DynamoDB item dict, omitting None fields."""
@@ -57,6 +63,8 @@ class ReceiptRecord:
             item["fileName"] = self.file_name
         if self.uploaded_at:
             item["uploadedAt"] = self.uploaded_at
+        if self.content_hash:
+            item["contentHash"] = self.content_hash
         return item
 
 
@@ -92,10 +100,26 @@ def validate_presign_request(payload: dict[str, Any]) -> PresignRequest:
             )
         file_name = file_name.strip() or None
 
+    raw_hash = payload.get("contentHash")
+    content_hash: str | None = None
+    if raw_hash is not None and raw_hash != "":
+        if not isinstance(raw_hash, str) or not _SHA256_HEX_RE.match(raw_hash.strip()):
+            raise ValidationError(
+                code="INVALID_CONTENT_HASH",
+                message="contentHash must be a 64-character hexadecimal SHA-256 digest.",
+            )
+        content_hash = raw_hash.strip().lower()
+
+    raw_force = payload.get("force", False)
+    if not isinstance(raw_force, bool):
+        raise ValidationError(code="INVALID_FORCE", message="force must be a boolean.")
+
     return PresignRequest(
         content_type=content_type,
         file_size=file_size,
         file_name=file_name,
+        content_hash=content_hash,
+        force=raw_force,
     )
 
 

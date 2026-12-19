@@ -8,22 +8,15 @@ from decimal import Decimal
 from typing import Any
 
 import boto3
-from PIL import Image, ImageEnhance, ImageOps
 
 from analytics import ist_today, to_decimal
-from config import (
-    MAX_WARRANTY_ENHANCED_DIM,
-    VAULT_PREFIX,
-    WARRANTY_ENHANCED_QUALITY,
-    get_warranty_items_table_name,
-)
+from config import VAULT_PREFIX, get_warranty_items_table_name
 from db import put_warranty_item_if_not_exists
+from image_enhance import enhance_image_bytes, is_image_content_type
 from utils import get_logger, utc_now_iso
 from warranty import add_months_to_date
 
 logger = get_logger(__name__)
-
-_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/jpg", "image/png"})
 
 
 def _get_s3_client() -> Any:
@@ -41,11 +34,9 @@ def create_enhanced_vault_copy(
 ) -> str | None:
     """
     Create an enhanced archival JPEG copy under `vault/{userId}/{receiptId}/enhanced.jpg`
-    without modifying the original file under `uploads/`. Skips gracefully on PDFs or
-    corrupt/oversize images.
+    using the shared `image_enhance` ('archive' profile) helper without modifying `uploads/`.
     """
-    mime = str(content_type or "").strip().lower()
-    if mime not in _IMAGE_MIME_TYPES:
+    if not is_image_content_type(content_type):
         return None
     if not bucket or not original_key:
         return None
@@ -56,27 +47,7 @@ def create_enhanced_vault_copy(
     try:
         obj = client.get_object(Bucket=bucket, Key=original_key)
         raw_bytes = obj["Body"].read()
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            oriented = ImageOps.exif_transpose(img)
-            gray = oriented.convert("L")
-            boosted = ImageOps.autocontrast(gray, cutoff=1)
-            boosted = ImageEnhance.Contrast(boosted).enhance(1.2)
-            w, h = boosted.size
-            longest = max(w, h)
-            if longest > MAX_WARRANTY_ENHANCED_DIM:
-                scale = MAX_WARRANTY_ENHANCED_DIM / float(longest)
-                new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
-                resampling = getattr(Image, "Resampling", Image).LANCZOS
-                boosted = boosted.resize(new_size, resampling)
-
-            out_buf = io.BytesIO()
-            boosted.save(
-                out_buf,
-                format="JPEG",
-                quality=WARRANTY_ENHANCED_QUALITY,
-                optimize=True,
-            )
-            enhanced_bytes = out_buf.getvalue()
+        enhanced_bytes, _ = enhance_image_bytes(raw_bytes, profile="archive")
 
         client.put_object(
             Bucket=bucket,
@@ -85,7 +56,7 @@ def create_enhanced_vault_copy(
             ContentType="image/jpeg",
         )
         return vault_key
-    except (MemoryError, Image.DecompressionBombError, OSError, Exception) as exc:
+    except Exception as exc:
         logger.warning(
             "Skipped enhanced vault copy due to image error",
             extra={

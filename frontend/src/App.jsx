@@ -337,7 +337,11 @@ export default function App() {
             onActiveCountChange={setActiveInsightsCount}
           />
         ) : activePage === "upload" ? (
-          <Upload onUploadComplete={() => setActivePage("receipts")} />
+          <Upload
+            onUploadComplete={() => setActivePage("receipts")}
+            onOpenReceipt={openReceiptDetail}
+            onOpenExpense={openExpenseReview}
+          />
         ) : activePage === "receipts" ? (
           <Receipts onSelectReceipt={openReceiptDetail} />
         ) : activePage === "receiptDetail" && selectedReceiptId ? (

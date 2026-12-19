@@ -130,10 +130,26 @@ MONTHLY_SEND_RATE_LIMIT_PER_DAY: int = 3
 TEST_EMAIL_RATE_LIMIT_PER_DAY: int = 3
 DEFAULT_FRONTEND_BASE_URL: str = "http://localhost:5173"
 
+# Feature 8 & 9: Upload experience, preprocessing, reliability, & draft expenses configuration
+PREPROCESS_MODES: tuple[str, ...] = ("off", "on", "auto")
+DEFAULT_PREPROCESS_MODE: str = "off"
+MAX_PREPROCESS_OCR_DIM: int = 3000
+AUTO_PREPROCESS_MIN_LONGEST_SIDE: int = 900
+AUTO_PREPROCESS_MIN_LUMINANCE_STDDEV: float = 28.0
+DEFAULT_MAX_UPLOADS_PER_USER_PER_DAY: int = 200
+DEFAULT_PRESIGN_RATE_PER_MINUTE: int = 30
+MAX_STATUS_BATCH_IDS: int = 20
+DEFAULT_DRAFT_TTL_HOURS: int = 24
+MAX_OPEN_DRAFTS_PER_USER: int = 10
+MAX_DRAFTS_PER_CHAT_MESSAGE: int = 3
+ALLOWED_DRAFT_CURRENCIES: tuple[str, ...] = ("INR", "USD", "EUR", "GBP", "AED", "SGD")
+
 # Registry of per-user DynamoDB tables (used for governance & future account deletion)
 USER_DATA_TABLE_REGISTRY: tuple[dict[str, str], ...] = (
     {"envVar": "RECEIPTS_TABLE", "logicalName": "Receipts", "pk": "userId", "sk": "receiptId"},
+    {"envVar": "RECEIPT_HASHES_TABLE", "logicalName": "ReceiptHashes", "pk": "userId", "sk": "sha256"},
     {"envVar": "EXPENSES_TABLE", "logicalName": "Expenses", "pk": "userId", "sk": "expenseId"},
+    {"envVar": "EXPENSE_DRAFTS_TABLE", "logicalName": "ExpenseDrafts", "pk": "userId", "sk": "draftId"},
     {"envVar": "CATEGORIES_TABLE", "logicalName": "Categories", "pk": "userId", "sk": "categoryName"},
     {"envVar": "CORRECTIONS_TABLE", "logicalName": "Corrections", "pk": "userId", "sk": "vendorKey"},
     {"envVar": "BUDGETS_TABLE", "logicalName": "Budgets", "pk": "userId", "sk": "budgetKey"},
@@ -571,3 +587,47 @@ def get_monthly_summary_model_id() -> str:
         or os.environ.get("CHAT_MODEL_ID", "").strip()
         or os.environ.get("CATEGORIZER_MODEL_ID", "").strip()
     )
+
+
+def get_receipt_hashes_table_name() -> str:
+    return os.environ.get("RECEIPT_HASHES_TABLE", "").strip()
+
+
+def get_preprocess_mode() -> str:
+    raw = os.environ.get("PREPROCESS_MODE", DEFAULT_PREPROCESS_MODE).strip().lower()
+    return raw if raw in PREPROCESS_MODES else DEFAULT_PREPROCESS_MODE
+
+
+def get_max_uploads_per_user_per_day() -> int:
+    raw = os.environ.get(
+        "MAX_UPLOADS_PER_USER_PER_DAY", str(DEFAULT_MAX_UPLOADS_PER_USER_PER_DAY)
+    ).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_UPLOADS_PER_USER_PER_DAY
+
+
+def get_presign_rate_per_minute() -> int:
+    raw = os.environ.get(
+        "PRESIGN_RATE_PER_MINUTE", str(DEFAULT_PRESIGN_RATE_PER_MINUTE)
+    ).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_PRESIGN_RATE_PER_MINUTE
+
+
+def get_expense_drafts_table_name() -> str:
+    table_name = os.environ.get("EXPENSE_DRAFTS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("EXPENSE_DRAFTS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_draft_ttl_hours() -> int:
+    raw = os.environ.get("DRAFT_TTL_HOURS", str(DEFAULT_DRAFT_TTL_HOURS)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_DRAFT_TTL_HOURS

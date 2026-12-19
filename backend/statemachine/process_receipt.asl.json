@@ -52,6 +52,61 @@
           "Next": "MarkFailed"
         }
       ],
+      "Next": "Preprocess"
+    },
+    "Preprocess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${PreprocessFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "bucket.$": "$.bucket",
+          "key.$": "$.key",
+          "contentType.$": "$.contentType"
+        }
+      },
+      "ResultSelector": {
+        "sourceKey.$": "$.Payload.sourceKey",
+        "preprocessApplied.$": "$.Payload.preprocessApplied",
+        "reason.$": "$.Payload.reason"
+      },
+      "ResultPath": "$.preprocessResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.preprocessError",
+          "Next": "PreprocessFallbackError"
+        }
+      ],
+      "Next": "ExtractTextract"
+    },
+    "PreprocessFallbackError": {
+      "Type": "Pass",
+      "Comment": "Preprocessing errors must never block extraction; fall back to original S3 key.",
+      "Parameters": {
+        "sourceKey.$": "$.key",
+        "preprocessApplied": false,
+        "reason": "preprocess_error"
+      },
+      "ResultPath": "$.preprocessResult",
       "Next": "ExtractTextract"
     },
     "ExtractTextract": {
@@ -59,7 +114,14 @@
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
         "FunctionName": "${ExtractTextractFunctionArn}",
-        "Payload.$": "$"
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "bucket.$": "$.bucket",
+          "key.$": "$.key",
+          "sourceKey.$": "$.preprocessResult.sourceKey",
+          "contentType.$": "$.contentType"
+        }
       },
       "ResultSelector": {
         "extraction.$": "$.Payload"

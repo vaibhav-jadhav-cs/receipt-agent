@@ -612,6 +612,42 @@ def increment_daily_test_email_counter(
     )
 
 
+def increment_presign_minute_rate(
+    table_name: str,
+    user_id: str,
+    utc_minute_str: str,
+    max_per_minute: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically enforce per-user per-minute presign rate limit."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"PRESIGN_MIN#{utc_minute_str}",
+        "presignCount",
+        max_per_minute,
+        ttl_epoch,
+    )
+
+
+def increment_daily_upload_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically enforce daily upload cap per user."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"UPLOAD_DAY#{utc_date_str}",
+        "uploadCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
 _GSI_KEY_ATTRS = frozenset({"invoiceDate", "vendorKey", "dupHash"})
 
 
@@ -2266,4 +2302,113 @@ def record_monthly_summary_email_outcome(
         Key={"userId": user_id, "month": month},
         UpdateExpression="SET emailStatus = :st, lastEmailAt = :at, updatedAt = :at",
         ExpressionAttributeValues={":st": email_status, ":at": sent_at},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Feature 8: ReceiptHashes deduplication, batch status & preprocess metadata
+# ---------------------------------------------------------------------------
+
+
+def claim_receipt_hash(
+    table_name: str,
+    user_id: str,
+    sha256_hex: str,
+    receipt_id: str,
+    created_at: str,
+    *,
+    force: bool = False,
+) -> tuple[bool, str | None]:
+    """
+    Atomically claim `sha256_hex` for `(userId, receiptId)` using `attribute_not_exists(sha256)`.
+    Returns `(True, None)` if claimed cleanly, or `(False, existingReceiptId)` on duplicate.
+    When `force=True`, writes under `{sha256}#force#{receiptId}` so forced re-uploads persist cleanly.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    sk_value = f"{sha256_hex}#force#{receipt_id}" if force else sha256_hex
+    item = {
+        "userId": user_id,
+        "sha256": sk_value,
+        "rawSha256": sha256_hex,
+        "receiptId": receipt_id,
+        "forced": bool(force),
+        "createdAt": created_at,
+    }
+    try:
+        table.put_item(
+            Item=sanitize_for_dynamodb(item),
+            ConditionExpression="attribute_not_exists(sha256)",
+        )
+        return True, None
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+
+    existing = table.get_item(Key={"userId": user_id, "sha256": sha256_hex}).get("Item")
+    return False, (str(existing.get("receiptId")) if existing else None)
+
+
+def batch_get_receipts(
+    table_name: str,
+    user_id: str,
+    receipt_ids: list[str],
+) -> dict[str, dict[str, Any]]:
+    """
+    Fetch Receipts items owned by `user_id` for `receipt_ids` via BatchGetItem
+    (retries UnprocessedKeys). Unknown or foreign IDs are omitted.
+    """
+    if not receipt_ids:
+        return {}
+    resource = get_dynamodb_resource()
+    results_by_id: dict[str, dict[str, Any]] = {}
+    unique_ids = list(dict.fromkeys(rid for rid in receipt_ids if rid))
+    for start in range(0, len(unique_ids), 100):
+        chunk = unique_ids[start : start + 100]
+        request_items: dict[str, Any] = {
+            table_name: {"Keys": [{"userId": user_id, "receiptId": rid} for rid in chunk]}
+        }
+        for attempt in range(5):
+            response = resource.batch_get_item(RequestItems=request_items)
+            for item in (response.get("Responses") or {}).get(table_name, []):
+                rid = item.get("receiptId")
+                if rid:
+                    results_by_id[str(rid)] = serialize_dynamodb_item(item)
+            unprocessed = response.get("UnprocessedKeys") or {}
+            if not unprocessed.get(table_name):
+                break
+            request_items = unprocessed
+            if attempt < 4:
+                time.sleep(random.uniform(0.05, 0.2 * (2**attempt)))
+        else:
+            raise RuntimeError("Failed to read all UnprocessedKeys during batch_get_receipts.")
+    return results_by_id
+
+
+def update_receipt_preprocess_metadata(
+    table_name: str,
+    user_id: str,
+    receipt_id: str,
+    *,
+    preprocess_applied: bool,
+    original_size: int | None = None,
+    preprocessed_size: int | None = None,
+    preprocess_reason: str | None = None,
+) -> None:
+    """Record preprocessing status and byte sizes on the Receipts item."""
+    table = get_dynamodb_resource().Table(table_name)
+    set_parts = ["preprocessApplied = :pa"]
+    values: dict[str, Any] = {":pa": bool(preprocess_applied)}
+    if original_size is not None:
+        set_parts.append("originalBytes = :ob")
+        values[":ob"] = int(original_size)
+    if preprocessed_size is not None:
+        set_parts.append("preprocessedBytes = :pb")
+        values[":pb"] = int(preprocessed_size)
+    if preprocess_reason:
+        set_parts.append("preprocessReason = :pr")
+        values[":pr"] = str(preprocess_reason)[:120]
+    table.update_item(
+        Key={"userId": user_id, "receiptId": receipt_id},
+        UpdateExpression="SET " + ", ".join(set_parts),
+        ExpressionAttributeValues=values,
     )

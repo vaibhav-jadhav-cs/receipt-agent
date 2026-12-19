@@ -28,21 +28,33 @@ async function apiFetch(path, options = {}) {
   if (!response.ok) {
     const err = new Error(data?.error?.message || `Request failed (${response.status})`);
     err.status = response.status;
-    err.code = data?.error?.code;
+    err.code = data?.error?.code || data?.code;
+    err.existingReceiptId = data?.existingReceiptId;
+    const retryRaw = Number(response.headers?.get?.("Retry-After") || 0);
+    err.retryAfterSeconds = Number.isFinite(retryRaw) && retryRaw > 0 ? retryRaw : null;
     throw err;
   }
   return data;
 }
 
-export async function requestPresignedUpload({ contentType, fileSize, fileName }) {
+export async function requestPresignedUpload(
+  { contentType, fileSize, fileName, contentHash, force = false },
+  { signal } = {}
+) {
   return apiFetch("/receipts/presign", {
     method: "POST",
-    body: JSON.stringify({ contentType, fileSize, fileName }),
+    signal,
+    body: JSON.stringify({ contentType, fileSize, fileName, contentHash, force }),
   });
 }
 
 export async function listReceipts() {
   return apiFetch("/receipts", { method: "GET" });
+}
+
+export async function getReceiptsBatchStatus(ids, { signal } = {}) {
+  const clean = (ids || []).slice(0, 20).map((id) => encodeURIComponent(id));
+  return apiFetch(`/receipts/status?ids=${clean.join(",")}`, { method: "GET", signal });
 }
 
 export async function getReceiptDetail(receiptId) {
@@ -385,11 +397,19 @@ export async function sendMonthlyReportNow(month) {
   return apiFetch(`/reports/monthly/send${qs}`, { method: "POST" });
 }
 
-export function uploadFileToS3(uploadUrl, file, onProgress) {
+export function uploadFileToS3(uploadUrl, file, onProgress, { signal, contentType } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Upload aborted.", "AbortError"));
+      return;
+    }
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", uploadUrl, true);
-    xhr.setRequestHeader("Content-Type", file.type);
+    xhr.setRequestHeader("Content-Type", contentType || file.type || "application/octet-stream");
+
+    const onAbort = () => xhr.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && typeof onProgress === "function") {
@@ -399,15 +419,24 @@ export function uploadFileToS3(uploadUrl, file, onProgress) {
     };
 
     xhr.onload = () => {
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve();
       } else {
-        reject(new Error(`S3 upload failed with status ${xhr.status}`));
+        const err = new Error(`S3 upload failed with status ${xhr.status}`);
+        err.status = xhr.status;
+        reject(err);
       }
     };
 
-    xhr.onerror = () => reject(new Error("Network error while uploading file to S3."));
-    xhr.onabort = () => reject(new Error("Upload was aborted."));
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error("Network error while uploading file to S3."));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Upload was aborted.", "AbortError"));
+    };
     xhr.send(file);
   });
 }
