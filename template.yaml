@@ -102,6 +102,30 @@ Parameters:
     MinValue: 1
     Description: Default expected refund window in days when marking an expense PENDING refund.
 
+  PriceLlmEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable optional batched LLM item normalisation for unmatched line items (default false).
+
+  PriceLlmPerUserPerDay:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: Maximum number of optional price normalisation LLM calls per user per UTC day.
+
+  PriceIncreasePercent:
+    Type: String
+    Default: "5"
+    Description: Minimum percent increase per base unit before raising a PRICE_INCREASE insight.
+
+  PriceIncreaseMinInr:
+    Type: String
+    Default: "1.00"
+    Description: Minimum absolute unit price increase (INR) before raising a PRICE_INCREASE insight.
+
   SenderEmail:
     Type: String
     Default: ""
@@ -472,6 +496,53 @@ Resources:
           Projection:
             ProjectionType: ALL
 
+  PriceItemsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-price-items"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: itemKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: itemKey
+          KeyType: RANGE
+
+  PriceObservationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-price-observations"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: obsKey
+          AttributeType: S
+        - AttributeName: expenseId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: obsKey
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: ByExpenseId
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: expenseId
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+
   # ---------------------------------------------------------------------------
   # Authentication: Amazon Cognito User Pool & App Client (no client secret)
   # ---------------------------------------------------------------------------
@@ -713,6 +784,8 @@ Resources:
           CORRECTIONS_TABLE: !Ref CorrectionsTable
           CATEGORIES_TABLE: !Ref CategoriesTable
           REFUND_EXPECTED_DAYS: !Ref RefundExpectedDays
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -750,6 +823,18 @@ Resources:
               Action:
                 - s3:GetObject
               Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/uploads/*"
+            - Sid: AllowSyncPriceMemoryOnEdit
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:BatchWriteItem
+              Resource:
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
+                - !Sub "${PriceObservationsTable.Arn}/index/ByExpenseId"
       Events:
         GetExpenseDetail:
           Type: HttpApi
@@ -1298,6 +1383,10 @@ Resources:
           USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
           SPEND_SPIKE_MIN_AMOUNT: !Ref SpendSpikeMinAmount
           NEW_VENDOR_LARGE_THRESHOLD: !Ref NewVendorLargeThreshold
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          PRICE_INCREASE_PERCENT: !Ref PriceIncreasePercent
+          PRICE_INCREASE_MIN_INR: !Ref PriceIncreaseMinInr
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1326,6 +1415,13 @@ Resources:
               Action:
                 - dynamodb:UpdateItem
               Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowReadPriceMemoryForInsights
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
       Events:
         GetInsights:
           Type: HttpApi
@@ -1754,6 +1850,132 @@ Resources:
                 - s3:PutObject
               Resource: !Sub "arn:${AWS::Partition}:s3:::receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}/vault/*"
 
+  RecordPricesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-record-prices"
+      CodeUri: backend/functions/record_prices/
+      Timeout: 25
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Synchronise item unit price memory (PriceItems & PriceObservations) after SaveExpense.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          PRICE_LLM_ENABLED: !Ref PriceLlmEnabled
+          PRICE_LLM_PER_USER_PER_DAY: !Ref PriceLlmPerUserPerDay
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          CATEGORIZER_MODEL_ID: !Ref CategorizerModelId
+          CHAT_MODEL_ID: !Ref ChatModelId
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadExpenseForPriceSync
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt ExpensesTable.Arn
+            - Sid: AllowManagePriceItemsAndObservations
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:BatchWriteItem
+              Resource:
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
+                - !Sub "${PriceObservationsTable.Arn}/index/ByExpenseId"
+            - Sid: AllowIncrementPriceLlmDailyCounter
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeOptionalPriceLlmModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports direct foundation models and cross-region inference profiles.
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${CategorizerModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${CategorizerModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+
+  PricesApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-prices-api"
+      CodeUri: backend/functions/prices_api/
+      Timeout: 20
+      Description: Price Watch list, item detail series, ignore/rename PATCH, and dry-run/apply item merge.
+      Environment:
+        Variables:
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowManageOwnPriceWatchData
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:BatchWriteItem
+              Resource:
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
+                - !Sub "${PriceObservationsTable.Arn}/index/ByExpenseId"
+      Events:
+        ListPriceItems:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /prices/items
+            Method: GET
+        GetPriceItemDetail:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /prices/items/{itemKey}
+            Method: GET
+        PatchPriceItem:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /prices/items/{itemKey}
+            Method: PATCH
+        MergePriceItems:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /prices/items/merge
+            Method: POST
+
   MarkFailedFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -1810,6 +2032,7 @@ Resources:
                   - !GetAtt EnrichFunction.Arn
                   - !GetAtt SaveExpenseFunction.Arn
                   - !GetAtt CreateWarrantyItemsFunction.Arn
+                  - !GetAtt RecordPricesFunction.Arn
                   - !GetAtt MarkFailedFunction.Arn
               - Sid: AllowUpdateReceiptsTable
                 Effect: Allow
@@ -1850,6 +2073,7 @@ Resources:
         EnrichFunctionArn: !GetAtt EnrichFunction.Arn
         SaveExpenseFunctionArn: !GetAtt SaveExpenseFunction.Arn
         CreateWarrantyItemsFunctionArn: !GetAtt CreateWarrantyItemsFunction.Arn
+        RecordPricesFunctionArn: !GetAtt RecordPricesFunction.Arn
         MarkFailedFunctionArn: !GetAtt MarkFailedFunction.Arn
       Role: !GetAtt ProcessReceiptStateMachineRole.Arn
       Tracing:
@@ -1893,6 +2117,14 @@ Outputs:
   BudgetsTableName:
     Description: DynamoDB Budgets table name
     Value: !Ref BudgetsTable
+
+  PriceItemsTableName:
+    Description: DynamoDB PriceItems table name
+    Value: !Ref PriceItemsTable
+
+  PriceObservationsTableName:
+    Description: DynamoDB PriceObservations table name
+    Value: !Ref PriceObservationsTable
 
   Region:
     Description: AWS deployment region

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getAnalyticsSummary, getBudgetStatus, getWarrantySummary } from "../api/client";
+import { getAnalyticsSummary, getBudgetStatus, getPriceItems, getWarrantySummary } from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
 
 function istTodayParts() {
@@ -69,6 +69,7 @@ export default function Dashboard({
   onOpenGstReport,
   onOpenBudgets,
   onOpenWarranty,
+  onOpenPrices,
 }) {
   const initialRange = useMemo(() => getPresetDates("this_month"), []);
   const [preset, setPreset] = useState("this_month");
@@ -79,6 +80,7 @@ export default function Dashboard({
   const [summary, setSummary] = useState(null);
   const [budgetStatus, setBudgetStatus] = useState(null);
   const [warrantySummary, setWarrantySummary] = useState(null);
+  const [priceItems, setPriceItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -86,7 +88,7 @@ export default function Dashboard({
     setLoading(true);
     setError("");
     try {
-      const [data, bStatus, wSummary] = await Promise.all([
+      const [data, bStatus, wSummary, pData] = await Promise.all([
         getAnalyticsSummary({
           from: fromDate,
           to: toDate,
@@ -94,10 +96,12 @@ export default function Dashboard({
         }),
         getBudgetStatus().catch(() => null),
         getWarrantySummary().catch(() => null),
+        getPriceItems({ limit: 50 }).catch(() => null),
       ]);
       setSummary(data);
       if (bStatus) setBudgetStatus(bStatus);
       if (wSummary) setWarrantySummary(wSummary);
+      if (pData && Array.isArray(pData.items)) setPriceItems(pData.items);
     } catch (err) {
       setError(err.message || "Failed to load analytics summary.");
     } finally {
@@ -478,6 +482,43 @@ export default function Dashboard({
               )}
             </div>
           )}
+
+          {(() => {
+            const currentMonthPrefix = fromDate.slice(0, 7);
+            const changedThisMonth = priceItems.filter(
+              (it) =>
+                !it.ignored &&
+                String(it.lastDate || "").startsWith(currentMonthPrefix) &&
+                it.changePercent !== null &&
+                it.changePercent !== undefined &&
+                Math.abs(Number(it.changePercent)) >= 5
+            );
+            if (changedThisMonth.length === 0) return null;
+            return (
+              <div className="insight-card" style={{ marginBottom: "1rem" }}>
+                <div className="section-header" style={{ marginBottom: "0.5rem" }}>
+                  <h3 style={{ margin: 0, fontSize: "1rem" }}>
+                    Price changes this month ({changedThisMonth.length})
+                  </h3>
+                  {typeof onOpenPrices === "function" && (
+                    <button type="button" className="link-btn" onClick={onOpenPrices}>
+                      Open Price Watch &rarr;
+                    </button>
+                  )}
+                </div>
+                <ul className="issue-list">
+                  {changedThisMonth.slice(0, 5).map((it) => (
+                    <li key={it.itemKey}>
+                      <strong>{it.displayName}</strong> at {it.lastVendorKey || "vendor"}:{" "}
+                      {it.currency || "INR"} {it.latestUnitPrice} ({it.baseUnitLabel},{" "}
+                      {Number(it.changePercent) > 0 ? "+" : ""}
+                      {it.changePercent}%)
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })()}
 
           {summary.expenseCount === 0 ? (
             <div className="alert alert-info">

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -62,6 +63,7 @@ from organise import (
     validate_tags,
 )
 from parsing import decimals_to_str, parse_amount, parse_date
+from price_sync import sync_prices_for_expense
 from utils import (
     error_response,
     extract_request_id,
@@ -452,6 +454,24 @@ def _handle_patch_expense(
             vendor_name=merged_state.get("vendorName"),
         )
 
+    # Sync unit price memory when line items, vendor, date, status, or documentType change.
+    price_trigger_fields = {"lineItems", "vendorName", "invoiceDate", "documentType", "total", "subtotal", "tax"}
+    if (
+        os.environ.get("PRICE_ITEMS_TABLE", "").strip()
+        and os.environ.get("PRICE_OBSERVATIONS_TABLE", "").strip()
+        and (
+            updated_expense.get("status") != current_raw.get("status")
+            or bool(changed_fields & price_trigger_fields)
+        )
+    ):
+        try:
+            sync_prices_for_expense(user_id, expense_id, expense=updated_expense, llm_enabled=False)
+        except Exception as exc:
+            logger.warning(
+                "Non-fatal price sync error after PATCH",
+                extra={"requestId": request_id, "userId": user_id, "expenseId": expense_id, "errorType": type(exc).__name__},
+            )
+
     logger.info(
         "Updated expense",
         extra={
@@ -514,6 +534,15 @@ def _handle_confirm_expense(
         )
     except ConflictError as exc:
         return error_response(409, "CONFLICT", str(exc))
+
+    if os.environ.get("PRICE_ITEMS_TABLE", "").strip() and os.environ.get("PRICE_OBSERVATIONS_TABLE", "").strip():
+        try:
+            sync_prices_for_expense(user_id, expense_id, expense=confirmed, llm_enabled=False)
+        except Exception as exc:
+            logger.warning(
+                "Non-fatal price sync error after confirm",
+                extra={"requestId": request_id, "userId": user_id, "expenseId": expense_id, "errorType": type(exc).__name__},
+            )
 
     logger.info(
         "Confirmed expense",

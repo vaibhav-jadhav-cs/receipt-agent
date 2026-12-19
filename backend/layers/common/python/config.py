@@ -78,6 +78,61 @@ PAYMENT_METHODS: tuple[str, ...] = ("CASH", "UPI", "CARD", "NETBANKING", "WALLET
 PAYMENT_METHOD_SOURCES: tuple[str, ...] = ("PRINTED", "USER")
 REFUND_STATUSES: tuple[str, ...] = ("NONE", "PENDING", "PARTIAL", "REFUNDED", "REJECTED")
 
+# Feature 6: Price Memory & Price Watch configuration
+DEFAULT_PRICE_LLM_ENABLED: bool = False
+DEFAULT_PRICE_LLM_PER_USER_PER_DAY: int = 50
+DEFAULT_PRICE_INCREASE_PERCENT: Decimal = Decimal("5")
+DEFAULT_PRICE_INCREASE_MIN_INR: Decimal = Decimal("1.00")
+DEFAULT_PRICE_CHEAPER_PERCENT: Decimal = Decimal("10")
+PRICE_INSIGHT_CAP_PER_RUN: int = 10
+DEFAULT_PRICE_NOISE_TOKENS: frozenset[str] = frozenset(
+    {
+        "mrp",
+        "offer",
+        "fresh",
+        "new",
+        "pack",
+        "combo",
+        "special",
+        "value",
+        "saver",
+        "promo",
+        "promotion",
+        "discount",
+        "sale",
+        "super",
+        "mega",
+        "best",
+        "quality",
+        "deal",
+        "free",
+        "rs",
+        "inr",
+        "price",
+        "only",
+        "net",
+        "wt",
+        "weight",
+        "qty",
+    }
+)
+
+# Registry of per-user DynamoDB tables (used for governance & future account deletion)
+USER_DATA_TABLE_REGISTRY: tuple[dict[str, str], ...] = (
+    {"envVar": "RECEIPTS_TABLE", "logicalName": "Receipts", "pk": "userId", "sk": "receiptId"},
+    {"envVar": "EXPENSES_TABLE", "logicalName": "Expenses", "pk": "userId", "sk": "expenseId"},
+    {"envVar": "CATEGORIES_TABLE", "logicalName": "Categories", "pk": "userId", "sk": "categoryName"},
+    {"envVar": "CORRECTIONS_TABLE", "logicalName": "Corrections", "pk": "userId", "sk": "vendorKey"},
+    {"envVar": "BUDGETS_TABLE", "logicalName": "Budgets", "pk": "userId", "sk": "budgetKey"},
+    {"envVar": "INSIGHTS_TABLE", "logicalName": "Insights", "pk": "userId", "sk": "insightId"},
+    {"envVar": "CHAT_SESSIONS_TABLE", "logicalName": "ChatSessions", "pk": "userId", "sk": "sessionId"},
+    {"envVar": "USAGE_COUNTERS_TABLE", "logicalName": "UsageCounters", "pk": "userId", "sk": "counterKey"},
+    {"envVar": "WARRANTY_ITEMS_TABLE", "logicalName": "WarrantyItems", "pk": "userId", "sk": "warrantyId"},
+    {"envVar": "USER_PREFS_TABLE", "logicalName": "UserPrefs", "pk": "userId", "sk": ""},
+    {"envVar": "PRICE_ITEMS_TABLE", "logicalName": "PriceItems", "pk": "userId", "sk": "itemKey"},
+    {"envVar": "PRICE_OBSERVATIONS_TABLE", "logicalName": "PriceObservations", "pk": "userId", "sk": "obsKey"},
+)
+
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
 SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")
 LLM_FALLBACK_FAILED_CODE: str = "LLM_FALLBACK_FAILED"
@@ -395,3 +450,80 @@ def get_sender_email() -> str:
 
 def get_ses_region() -> str:
     return os.environ.get("SES_REGION", os.environ.get("AWS_REGION", "us-east-1")).strip() or "us-east-1"
+
+
+def get_price_items_table_name() -> str:
+    table_name = os.environ.get("PRICE_ITEMS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("PRICE_ITEMS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_price_observations_table_name() -> str:
+    table_name = os.environ.get("PRICE_OBSERVATIONS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("PRICE_OBSERVATIONS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_price_llm_enabled() -> bool:
+    raw = os.environ.get("PRICE_LLM_ENABLED", "false").strip().lower()
+    return raw in ("true", "1", "yes", "on")
+
+
+def get_price_llm_per_user_per_day() -> int:
+    raw = os.environ.get(
+        "PRICE_LLM_PER_USER_PER_DAY", str(DEFAULT_PRICE_LLM_PER_USER_PER_DAY)
+    ).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_PRICE_LLM_PER_USER_PER_DAY
+
+
+def get_price_increase_threshold_percent() -> Decimal:
+    raw = os.environ.get(
+        "PRICE_INCREASE_PERCENT", str(DEFAULT_PRICE_INCREASE_PERCENT)
+    ).strip()
+    try:
+        val = Decimal(raw)
+        return val if val.is_finite() and val > Decimal("0") else DEFAULT_PRICE_INCREASE_PERCENT
+    except InvalidOperation:
+        return DEFAULT_PRICE_INCREASE_PERCENT
+
+
+def get_price_increase_min_absolute() -> Decimal:
+    raw = os.environ.get(
+        "PRICE_INCREASE_MIN_INR", str(DEFAULT_PRICE_INCREASE_MIN_INR)
+    ).strip()
+    try:
+        val = Decimal(raw)
+        return val if val.is_finite() and val >= Decimal("0") else DEFAULT_PRICE_INCREASE_MIN_INR
+    except InvalidOperation:
+        return DEFAULT_PRICE_INCREASE_MIN_INR
+
+
+def get_price_model_id() -> str:
+    return (
+        os.environ.get("PRICE_MODEL_ID", "").strip()
+        or os.environ.get("CATEGORIZER_MODEL_ID", "").strip()
+        or os.environ.get("CHAT_MODEL_ID", "").strip()
+    )
+
+
+def get_price_noise_tokens() -> frozenset[str]:
+    raw = os.environ.get("PRICE_NOISE_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_PRICE_NOISE_TOKENS
+    custom = {tok.strip().lower() for tok in raw.split(",") if tok.strip()}
+    return frozenset(DEFAULT_PRICE_NOISE_TOKENS | custom)
+
+
+def get_user_data_tables() -> list[dict[str, str]]:
+    """Return configured per-user DynamoDB tables from the registry for governance/deletion."""
+    configured: list[dict[str, str]] = []
+    for entry in USER_DATA_TABLE_REGISTRY:
+        name = os.environ.get(entry["envVar"], "").strip()
+        if name:
+            configured.append({**entry, "tableName": name})
+    return configured

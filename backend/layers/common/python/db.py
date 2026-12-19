@@ -44,6 +44,9 @@ _MONEY_FIELD_KEYS = frozenset(
         "refundedAmount",
         "pendingRefundAmount",
         "amount",
+        "lastUnitPrice",
+        "unitPricePerBase",
+        "sizeValue",
     }
 )
 
@@ -531,6 +534,24 @@ def increment_daily_voice_edit_counter(
         user_id,
         f"VOICE_EDIT#{utc_date_str}",
         "voiceEditCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def increment_daily_price_llm_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily optional price normalisation LLM counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"PRICE_LLM#{utc_date_str}",
+        "priceLlmCount",
         max_per_day,
         ttl_epoch,
     )
@@ -1752,3 +1773,216 @@ def transact_update_expenses(
         if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
             raise ConflictError("One or both expenses were modified concurrently.") from exc
         raise
+
+
+# ---------------------------------------------------------------------------
+# Feature 6: PriceItems and PriceObservations persistence helpers
+# ---------------------------------------------------------------------------
+
+
+def get_price_item(
+    table_name: str,
+    user_id: str,
+    item_key: str,
+    *,
+    raw: bool = False,
+) -> dict[str, Any] | None:
+    """Fetch a single PriceItems record for `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    resp = table.get_item(Key={"userId": user_id, "itemKey": item_key})
+    item = resp.get("Item")
+    if not item:
+        return None
+    return item if raw else serialize_dynamodb_item(item)
+
+
+def query_price_items_by_user(
+    table_name: str,
+    user_id: str,
+    *,
+    raw: bool = False,
+) -> list[dict[str, Any]]:
+    """Paginated query of all PriceItems owned by `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("userId").eq(user_id)}
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return items if raw else [serialize_dynamodb_item(it) for it in items]
+
+
+def upsert_price_item(
+    table_name: str,
+    item: dict[str, Any],
+) -> None:
+    """Persist or update a PriceItems summary record."""
+    table = get_dynamodb_resource().Table(table_name)
+    table.put_item(Item=sanitize_for_dynamodb(item))
+
+
+def delete_price_item(table_name: str, user_id: str, item_key: str) -> None:
+    """Delete a PriceItems summary record owned by `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    table.delete_item(Key={"userId": user_id, "itemKey": item_key})
+
+
+def update_price_item_fields(
+    table_name: str,
+    user_id: str,
+    item_key: str,
+    updates: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Update PriceItems editable metadata (`ignored`, `displayName`) if owned by caller."""
+    table = get_dynamodb_resource().Table(table_name)
+    set_parts: list[str] = ["updatedAt = :now", "version = if_not_exists(version, :zero) + :one"]
+    names: dict[str, str] = {}
+    values: dict[str, Any] = {
+        ":now": updates.get("updatedAt"),
+        ":zero": 0,
+        ":one": 1,
+    }
+    if "ignored" in updates:
+        set_parts.append("ignored = :ign")
+        values[":ign"] = bool(updates["ignored"])
+    if "displayName" in updates:
+        set_parts.append("displayName = :dn")
+        values[":dn"] = str(updates["displayName"])
+        set_parts.append("customDisplayName = :cdn")
+        values[":cdn"] = True
+
+    try:
+        kwargs: dict[str, Any] = {
+            "Key": {"userId": user_id, "itemKey": item_key},
+            "UpdateExpression": "SET " + ", ".join(set_parts),
+            "ConditionExpression": "attribute_exists(itemKey)",
+            "ExpressionAttributeValues": values,
+            "ReturnValues": "ALL_NEW",
+        }
+        if names:
+            kwargs["ExpressionAttributeNames"] = names
+        resp = table.update_item(**kwargs)
+        return serialize_dynamodb_item(resp["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise
+
+
+def query_price_observations_for_item(
+    table_name: str,
+    user_id: str,
+    item_key: str,
+    *,
+    raw: bool = False,
+) -> list[dict[str, Any]]:
+    """Query all PriceObservations for one `itemKey` using obsKey prefix (`itemKey#`)."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id)
+        & Key("obsKey").begins_with(f"{item_key}#"),
+    }
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return items if raw else [serialize_dynamodb_item(it) for it in items]
+
+
+def query_price_observations_by_user(
+    table_name: str,
+    user_id: str,
+    *,
+    raw: bool = False,
+) -> list[dict[str, Any]]:
+    """Paginated query of all PriceObservations owned by `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("userId").eq(user_id)}
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return items if raw else [serialize_dynamodb_item(it) for it in items]
+
+
+def query_price_observations_for_expense(
+    table_name: str,
+    user_id: str,
+    expense_id: str,
+    *,
+    raw: bool = False,
+) -> list[dict[str, Any]]:
+    """Query existing PriceObservations for `(userId, expenseId)` via ByExpenseId GSI."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "IndexName": "ByExpenseId",
+        "KeyConditionExpression": Key("userId").eq(user_id) & Key("expenseId").eq(expense_id),
+    }
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return items if raw else [serialize_dynamodb_item(it) for it in items]
+
+
+def batch_write_price_observations(
+    table_name: str,
+    *,
+    put_items: list[dict[str, Any]] | None = None,
+    delete_keys: list[dict[str, str]] | None = None,
+) -> int:
+    """
+    Execute BatchWriteItem in groups of 25 with exponential backoff retry for UnprocessedItems.
+    Returns total write requests successfully submitted.
+    """
+    requests: list[dict[str, Any]] = []
+    seen_deletes: set[tuple[str, str]] = set()
+    for key in delete_keys or []:
+        uid = str(key.get("userId") or "")
+        okey = str(key.get("obsKey") or "")
+        if not uid or not okey or (uid, okey) in seen_deletes:
+            continue
+        seen_deletes.add((uid, okey))
+        requests.append({"DeleteRequest": {"Key": {"userId": uid, "obsKey": okey}}})
+
+    for item in put_items or []:
+        sanitized = sanitize_for_dynamodb(item)
+        requests.append({"PutRequest": {"Item": sanitized}})
+
+    if not requests:
+        return 0
+
+    resource = get_dynamodb_resource()
+    processed = 0
+    for start in range(0, len(requests), 25):
+        chunk = requests[start : start + 25]
+        pending: dict[str, list[dict[str, Any]]] = {table_name: chunk}
+        for attempt in range(6):
+            resp = resource.batch_write_item(RequestItems=pending)
+            unprocessed = resp.get("UnprocessedItems") or {}
+            if not unprocessed.get(table_name):
+                break
+            pending = {table_name: list(unprocessed[table_name])}
+            if attempt < 5:
+                time.sleep(random.uniform(0.05, 0.2 * (2**attempt)))
+        else:
+            remaining = len(pending.get(table_name, []))
+            raise RuntimeError(f"Failed to batch write {remaining} unprocessed price observation(s).")
+        processed += len(chunk)
+    return processed

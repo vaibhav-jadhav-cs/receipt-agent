@@ -17,8 +17,16 @@ from analytics import (
     normalize_currency,
     to_decimal,
 )
+from config import (
+    BUDGET_TOTAL_KEY,
+    DEFAULT_NEW_VENDOR_LARGE_THRESHOLD,
+    DEFAULT_PRICE_CHEAPER_PERCENT,
+    DEFAULT_PRICE_INCREASE_MIN_INR,
+    DEFAULT_PRICE_INCREASE_PERCENT,
+    DEFAULT_SPEND_SPIKE_MIN_AMOUNT,
+    PRICE_INSIGHT_CAP_PER_RUN,
+)
 from refunds import find_refund_match_candidates
-from config import BUDGET_TOTAL_KEY, DEFAULT_NEW_VENDOR_LARGE_THRESHOLD, DEFAULT_SPEND_SPIKE_MIN_AMOUNT
 from vendor_key import normalize_vendor_key
 
 _ALLOWED_EXPENSE_STATUSES = frozenset({"VALIDATED", "CONFIRMED"})
@@ -533,13 +541,204 @@ def _detect_refund_match_suggestions(
     return insights
 
 
+def _detect_price_insights(
+    price_items: list[dict[str, Any]],
+    price_observations: list[dict[str, Any]],
+    *,
+    reference_date: date,
+    increase_percent_threshold: Decimal = DEFAULT_PRICE_INCREASE_PERCENT,
+    increase_min_absolute: Decimal = DEFAULT_PRICE_INCREASE_MIN_INR,
+    cheaper_percent_threshold: Decimal = DEFAULT_PRICE_CHEAPER_PERCENT,
+    max_per_run: int = PRICE_INSIGHT_CAP_PER_RUN,
+) -> list[dict[str, Any]]:
+    """
+    Detect PRICE_INCREASE (WARNING) and CHEAPER_ELSEWHERE (INFO), ranked by rupee impact
+    and capped at `max_per_run` (10). Ignores items marked `ignored=True`.
+    """
+    if not price_observations:
+        return []
+
+    items_by_key = {str(it.get("itemKey") or ""): it for it in (price_items or []) if it.get("itemKey")}
+    obs_by_item: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for obs in price_observations:
+        ikey = str(obs.get("itemKey") or "").strip()
+        if not ikey and "#" in str(obs.get("obsKey") or ""):
+            ikey = str(obs["obsKey"]).split("#", 1)[0]
+        if not ikey:
+            continue
+        meta = items_by_key.get(ikey)
+        if meta and bool(meta.get("ignored")):
+            continue
+        d_str = str(obs.get("date") or "").strip()[:10]
+        try:
+            d_obj = date.fromisoformat(d_str)
+        except ValueError:
+            continue
+        upb = to_decimal(obs.get("unitPricePerBase")) or to_decimal(obs.get("unitPrice"))
+        if upb is None or upb <= Decimal("0"):
+            continue
+        obs_by_item[ikey].append(
+            {
+                **obs,
+                "itemKey": ikey,
+                "_date": d_obj,
+                "_dateStr": d_str,
+                "_upb": upb,
+                "_linePrice": to_decimal(obs.get("linePrice")) or upb,
+                "_vendorKey": str(obs.get("vendorKey") or "unknown").strip() or "unknown",
+                "_currency": normalize_currency(obs.get("currency")),
+                "_sizeUnit": obs.get("sizeUnit") or (meta or {}).get("sizeUnit"),
+                "_baseLabel": str(obs.get("baseUnitLabel") or (meta or {}).get("baseUnitLabel") or "per unit"),
+            }
+        )
+
+    candidates: list[tuple[Decimal, dict[str, Any]]] = []
+    window_60d_start = reference_date - timedelta(days=60)
+
+    for ikey, rows in obs_by_item.items():
+        meta = items_by_key.get(ikey) or {}
+        display_name = str(meta.get("displayName") or ikey.replace("-", " ").title())
+        rows.sort(key=lambda r: (r["_date"], str(r.get("obsKey") or "")))
+
+        # 1. PRICE_INCREASE: same itemKey + same vendor + >=7 days separation + >= pct% and >= abs min
+        by_vendor: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            by_vendor[r["_vendorKey"]].append(r)
+
+        for vkey, v_rows in by_vendor.items():
+            if len(v_rows) < 2:
+                continue
+            latest = v_rows[-1]
+            cur = latest["_currency"]
+            prior_candidates = [
+                p
+                for p in v_rows[:-1]
+                if p["_currency"] == cur
+                and p["_sizeUnit"] == latest["_sizeUnit"]
+                and (latest["_date"] - p["_date"]).days >= 7
+            ]
+            if not prior_candidates:
+                continue
+            prev = prior_candidates[-1]
+            delta = latest["_upb"] - prev["_upb"]
+            if delta < increase_min_absolute:
+                continue
+            pct = (delta / prev["_upb"]) * Decimal("100")
+            if pct < increase_percent_threshold:
+                continue
+
+            rupee_impact = (
+                latest["_linePrice"] * delta / latest["_upb"]
+                if latest["_upb"] > Decimal("0")
+                else delta
+            )
+            days_apart = (latest["_date"] - prev["_date"]).days
+            candidates.append(
+                (
+                    rupee_impact,
+                    {
+                        "insightId": f"PRICE_INCREASE#{_slugify(ikey)}#{_slugify(vkey)}#{latest['_dateStr']}",
+                        "type": "PRICE_INCREASE",
+                        "severity": "WARNING",
+                        "data": {
+                            "title": f"Price change noticed for {display_name}",
+                            "message": (
+                                f"Unit price for {display_name} at {vkey} rose from {cur} {fmt_money(prev['_upb'])} "
+                                f"on {prev['_dateStr']} to {cur} {fmt_money(latest['_upb'])} on {latest['_dateStr']} "
+                                f"(+{fmt_money(pct)}% {latest['_baseLabel']}, {days_apart} days later). "
+                                f"This may be a price change, a different pack, or the end of a promotion."
+                            ),
+                            "itemKey": ikey,
+                            "displayName": display_name,
+                            "vendorKey": vkey,
+                            "currency": cur,
+                            "previousUnitPrice": fmt_money(prev["_upb"]),
+                            "latestUnitPrice": fmt_money(latest["_upb"]),
+                            "percentIncrease": fmt_money(pct),
+                            "rupeeImpact": fmt_money(rupee_impact),
+                            "baseUnitLabel": latest["_baseLabel"],
+                            "previousDate": prev["_dateStr"],
+                            "latestDate": latest["_dateStr"],
+                            "expenseId": latest.get("expenseId"),
+                            "expenseIds": [latest.get("expenseId"), prev.get("expenseId")],
+                        },
+                    },
+                )
+            )
+
+        # 2. CHEAPER_ELSEWHERE: same itemKey, same base units, seen at another vendor in last 60 days >=10% cheaper
+        recent_rows = [r for r in rows if window_60d_start <= r["_date"] <= reference_date]
+        if len(recent_rows) >= 2:
+            latest = recent_rows[-1]
+            cur = latest["_currency"]
+            other_vendor_rows = [
+                r
+                for r in recent_rows
+                if r["_vendorKey"] != latest["_vendorKey"]
+                and r["_currency"] == cur
+                and r["_sizeUnit"] == latest["_sizeUnit"]
+            ]
+            if other_vendor_rows:
+                cheapest = min(other_vendor_rows, key=lambda r: r["_upb"])
+                diff = latest["_upb"] - cheapest["_upb"]
+                pct_lower = (diff / latest["_upb"]) * Decimal("100") if latest["_upb"] > Decimal("0") else Decimal("0")
+                if pct_lower >= cheaper_percent_threshold:
+                    rupee_impact = (
+                        latest["_linePrice"] * diff / latest["_upb"]
+                        if latest["_upb"] > Decimal("0")
+                        else diff
+                    )
+                    candidates.append(
+                        (
+                            rupee_impact,
+                            {
+                                "insightId": (
+                                    f"CHEAPER_ELSEWHERE#{_slugify(ikey)}#{_slugify(latest['_vendorKey'])}"
+                                    f"#{_slugify(cheapest['_vendorKey'])}#{latest['_dateStr'][:7]}"
+                                ),
+                                "type": "CHEAPER_ELSEWHERE",
+                                "severity": "INFO",
+                                "data": {
+                                    "title": f"Lower unit price seen for {display_name}",
+                                    "message": (
+                                        f"{display_name} was observed at {cur} {fmt_money(cheapest['_upb'])} {latest['_baseLabel']} "
+                                        f"from {cheapest['_vendorKey']} on {cheapest['_dateStr']} "
+                                        f"({fmt_money(pct_lower)}% lower than {cur} {fmt_money(latest['_upb'])} at {latest['_vendorKey']}). "
+                                        f"Promotions or pack sizes may explain part of the difference."
+                                    ),
+                                    "itemKey": ikey,
+                                    "displayName": display_name,
+                                    "vendorKey": latest["_vendorKey"],
+                                    "cheaperVendorKey": cheapest["_vendorKey"],
+                                    "currency": cur,
+                                    "latestUnitPrice": fmt_money(latest["_upb"]),
+                                    "cheaperUnitPrice": fmt_money(cheapest["_upb"]),
+                                    "percentLower": fmt_money(pct_lower),
+                                    "rupeeImpact": fmt_money(rupee_impact),
+                                    "baseUnitLabel": latest["_baseLabel"],
+                                    "expenseId": latest.get("expenseId"),
+                                    "expenseIds": [latest.get("expenseId"), cheapest.get("expenseId")],
+                                },
+                            },
+                        )
+                    )
+
+    candidates.sort(key=lambda pair: (-pair[0], str(pair[1].get("insightId") or "")))
+    return [ins for _, ins in candidates[:max_per_run]]
+
+
 def detect_insights(
     raw_expenses: list[dict[str, Any]],
     *,
     budgets: list[dict[str, Any]] | None = None,
+    price_items: list[dict[str, Any]] | None = None,
+    price_observations: list[dict[str, Any]] | None = None,
     reference_date: date | None = None,
     spend_spike_min_amount: Decimal = DEFAULT_SPEND_SPIKE_MIN_AMOUNT,
     new_vendor_large_threshold: Decimal = DEFAULT_NEW_VENDOR_LARGE_THRESHOLD,
+    price_increase_percent: Decimal = DEFAULT_PRICE_INCREASE_PERCENT,
+    price_increase_min_inr: Decimal = DEFAULT_PRICE_INCREASE_MIN_INR,
 ) -> list[dict[str, Any]]:
     """
     Run all deterministic insight detectors over VALIDATED and CONFIRMED expenses.
@@ -607,4 +806,14 @@ def detect_insights(
         )
     detected.extend(_detect_overdue_refunds(raw_expenses, reference_date=ref_date))
     detected.extend(_detect_refund_match_suggestions(raw_expenses))
+    if price_observations is not None:
+        detected.extend(
+            _detect_price_insights(
+                price_items or [],
+                price_observations,
+                reference_date=ref_date,
+                increase_percent_threshold=price_increase_percent,
+                increase_min_absolute=price_increase_min_inr,
+            )
+        )
     return detected

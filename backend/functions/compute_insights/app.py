@@ -11,6 +11,8 @@ from config import (
     get_expenses_table_name,
     get_insights_table_name,
     get_new_vendor_large_threshold,
+    get_price_increase_min_absolute,
+    get_price_increase_threshold_percent,
     get_spend_spike_min_amount,
     get_usage_counters_table_name,
 )
@@ -18,6 +20,8 @@ from db import (
     dismiss_user_insight,
     increment_insights_refresh_counter,
     query_expenses_by_date_range,
+    query_price_items_by_user,
+    query_price_observations_by_user,
     query_user_budgets,
     query_user_insights,
     scan_distinct_expense_users,
@@ -43,11 +47,19 @@ def compute_and_store_insights_for_user(user_id: str) -> int:
     expenses = query_expenses_by_date_range(get_expenses_table_name(), user_id, raw=True)
     budgets_table = os.environ.get("BUDGETS_TABLE", "").strip()
     budgets = query_user_budgets(budgets_table, user_id) if budgets_table else []
+    p_items_tbl = os.environ.get("PRICE_ITEMS_TABLE", "").strip()
+    p_obs_tbl = os.environ.get("PRICE_OBSERVATIONS_TABLE", "").strip()
+    price_items = query_price_items_by_user(p_items_tbl, user_id) if p_items_tbl else None
+    price_obs = query_price_observations_by_user(p_obs_tbl, user_id) if p_obs_tbl else None
     detected = detect_insights(
         expenses,
         budgets=budgets,
+        price_items=price_items,
+        price_observations=price_obs,
         spend_spike_min_amount=get_spend_spike_min_amount(),
         new_vendor_large_threshold=get_new_vendor_large_threshold(),
+        price_increase_percent=get_price_increase_threshold_percent(),
+        price_increase_min_inr=get_price_increase_min_absolute(),
     )
     insights_table = get_insights_table_name()
     now = utc_now_iso()

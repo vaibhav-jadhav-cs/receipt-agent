@@ -482,7 +482,7 @@
           "Next": "CreateWarrantyFallbackError"
         }
       ],
-      "Next": "MarkProcessed"
+      "Next": "RecordPrices"
     },
     "CreateWarrantyFallbackError": {
       "Type": "Pass",
@@ -492,6 +492,53 @@
         "skipped": true
       },
       "ResultPath": "$.warrantyResult",
+      "Next": "RecordPrices"
+    },
+    "RecordPrices": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${RecordPricesFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "saveResult.$": "$.saveResult"
+        }
+      },
+      "ResultPath": "$.priceSyncResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.priceSyncError",
+          "Next": "RecordPricesFallbackError"
+        }
+      ],
+      "Next": "MarkProcessed"
+    },
+    "RecordPricesFallbackError": {
+      "Type": "Pass",
+      "Comment": "Price memory sync errors never fail receipt processing.",
+      "Result": {
+        "recorded": 0,
+        "skipped": true
+      },
+      "ResultPath": "$.priceSyncResult",
       "Next": "MarkProcessed"
     },
     "MarkProcessed": {

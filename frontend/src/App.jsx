@@ -17,6 +17,7 @@ import Insights from "./pages/Insights";
 import Export from "./pages/Export";
 import Budgets from "./pages/Budgets";
 import Warranty from "./pages/Warranty";
+import PriceWatch from "./pages/PriceWatch";
 
 function hasExpensesUrlQuery() {
   if (typeof window === "undefined") return false;
@@ -185,6 +186,13 @@ export default function App() {
               </button>
               <button
                 type="button"
+                className={`nav-btn ${activePage === "prices" ? "nav-btn-active" : ""}`}
+                onClick={() => setActivePage("prices")}
+              >
+                Prices
+              </button>
+              <button
+                type="button"
                 className={`nav-btn ${activePage === "export" ? "nav-btn-active" : ""}`}
                 onClick={() => setActivePage("export")}
               >
@@ -287,11 +295,14 @@ export default function App() {
             onOpenGstReport={() => setActivePage("gst")}
             onOpenBudgets={() => setActivePage("budgets")}
             onOpenWarranty={() => setActivePage("warranty")}
+            onOpenPrices={() => setActivePage("prices")}
           />
         ) : activePage === "budgets" ? (
           <Budgets onOpenReviewQueue={() => setActivePage("reviewQueue")} />
         ) : activePage === "warranty" ? (
           <Warranty onOpenExpense={openExpenseReview} />
+        ) : activePage === "prices" ? (
+          <PriceWatch onOpenExpense={openExpenseReview} />
         ) : activePage === "gst" ? (
           <GstReport
             onOpenReview={openExpenseReview}

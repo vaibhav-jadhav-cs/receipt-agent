@@ -341,6 +341,33 @@ export async function getBudgetStatus({ month } = {}) {
   return apiFetch(`/budgets/status${qs}`, { method: "GET" });
 }
 
+export async function getPriceItems({ q = "", limit = 25, cursor = null } = {}) {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (limit) params.set("limit", String(limit));
+  if (cursor) params.set("cursor", cursor);
+  const qs = params.toString();
+  return apiFetch(`/prices/items${qs ? `?${qs}` : ""}`, { method: "GET" });
+}
+
+export async function getPriceItemDetail(itemKey) {
+  return apiFetch(`/prices/items/${encodeURIComponent(itemKey)}`, { method: "GET" });
+}
+
+export async function patchPriceItem(itemKey, payload) {
+  return apiFetch(`/prices/items/${encodeURIComponent(itemKey)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function mergePriceItems({ sourceKeys, targetKey, dryRun = true }) {
+  return apiFetch("/prices/items/merge", {
+    method: "POST",
+    body: JSON.stringify({ sourceKeys, targetKey, dryRun }),
+  });
+}
+
 export function uploadFileToS3(uploadUrl, file, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();

@@ -411,7 +411,9 @@ def test_asl_catch_paths_and_warranty_iam_least_privilege() -> None:
     assert states["EnrichFallbackError"]["Next"] == "SaveExpense"
     assert states["SaveExpense"]["Next"] == "CreateWarrantyItems"
     assert states["CreateWarrantyItems"]["Catch"][0]["Next"] == "CreateWarrantyFallbackError"
-    assert states["CreateWarrantyFallbackError"]["Next"] == "MarkProcessed"
+    assert states["CreateWarrantyFallbackError"]["Next"] == "RecordPrices"
+    assert states["RecordPrices"]["Catch"][0]["Next"] == "RecordPricesFallbackError"
+    assert states["RecordPricesFallbackError"]["Next"] == "MarkProcessed"
 
     tpl = yaml.load(TEMPLATE_PATH.read_text(encoding="utf-8"), Loader=_YamlLoader)
     create_stmts = tpl["Resources"]["CreateWarrantyItemsFunction"]["Properties"]["Policies"][0]["Statement"]

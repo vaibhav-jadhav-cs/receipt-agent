@@ -19,6 +19,7 @@ from config import (
     get_gemini_api_key_param,
     get_gemini_model_id,
     get_llm_provider,
+    get_price_model_id,
     get_voice_edit_model_id,
     get_warranty_model_id,
 )
@@ -130,6 +131,8 @@ def resolve_provider_and_model(
         return provider, get_voice_edit_model_id()
     if role == "warranty":
         return provider, get_warranty_model_id()
+    if role == "price":
+        return provider, get_price_model_id()
     raise ValueError(f"Unknown LLM role '{role}'.")
 
 
