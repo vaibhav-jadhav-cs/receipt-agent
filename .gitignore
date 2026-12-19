@@ -24,6 +24,9 @@ frontend/.env.local
 *.pem
 *.key
 
+# QA screenshots (never commit personal data or screenshots)
+docs/qa/screenshots/
+
 # OS / IDE
 .DS_Store
 Thumbs.db
