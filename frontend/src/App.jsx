@@ -213,7 +213,10 @@ export default function App() {
         <Login onAuthSuccess={checkAuth} />
       ) : activePage === "dashboard" ? (
         <Dashboard
+          user={user}
           onFilterExpenses={openFilteredExpenses}
+          onOpenUpload={() => setActivePage("upload")}
+          onOpenExpense={openExpenseReview}
           onOpenReviewQueue={() => setActivePage("reviewQueue")}
           onOpenGstReport={() => setActivePage("gst")}
           onOpenBudgets={() => setActivePage("budgets")}

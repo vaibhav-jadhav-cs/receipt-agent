@@ -5,8 +5,12 @@ import {
   getPriceItems,
   getSubscriptionsSummary,
   getWarrantySummary,
+  listExpenses,
 } from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
+import Icon from "../components/Icon";
+import ShopAvatar from "../components/ShopAvatar";
+import StatusBadge from "../components/StatusBadge";
 
 function istTodayParts() {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -54,23 +58,72 @@ function getPresetDates(preset) {
   };
 }
 
-function formatDeltaText(summaryCurrency) {
+function getGreeting() {
+  const hour = new Date().getHours();
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+function formatTodayDate() {
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  }).format(new Date());
+}
+
+function getDeltaMeta(summaryCurrency) {
   const prev = Number(summaryCurrency.previousTotalSpend || 0);
+  const curr = Number(summaryCurrency.totalSpend || 0);
   const diff = Number(summaryCurrency.changeAmount || 0);
   const cur = summaryCurrency.currency;
-  if (prev === 0 && Number(summaryCurrency.totalSpend || 0) === 0) {
-    return "No spend in current or previous period";
+  if (prev === 0 && curr === 0) {
+    return { tone: "neutral", text: "No spend in current or previous period" };
   }
   if (prev === 0) {
-    return `No prior period spend (+${cur} ${summaryCurrency.changeAmount})`;
+    return { tone: "positive", text: `↑ +${cur} ${summaryCurrency.changeAmount} vs prior` };
   }
-  const direction = diff > 0 ? "Up" : diff < 0 ? "Down" : "Unchanged";
-  const pct = summaryCurrency.changePercent ? ` (${summaryCurrency.changePercent}%)` : "";
-  return `${direction} ${cur} ${summaryCurrency.changeAmount}${pct} vs previous period`;
+  if (diff > 0) {
+    const pct = summaryCurrency.changePercent ? `+${summaryCurrency.changePercent}%` : `+${cur} ${summaryCurrency.changeAmount}`;
+    return { tone: "negative", text: `↑ ${pct} vs previous period` };
+  }
+  if (diff < 0) {
+    const pct = summaryCurrency.changePercent ? `${summaryCurrency.changePercent}%` : `${cur} ${summaryCurrency.changeAmount}`;
+    return { tone: "positive", text: `↓ ${pct} vs previous period` };
+  }
+  return { tone: "neutral", text: "→ 0% vs previous period" };
+}
+
+function MiniSparkline({ values = [] }) {
+  if (!Array.isArray(values) || values.length < 2) return null;
+  const nums = values.map((v) => Number(v) || 0);
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  const span = max - min || 1;
+  const width = 96;
+  const height = 26;
+  const pts = nums
+    .map((n, i) => {
+      const x = (i / (nums.length - 1)) * width;
+      const y = height - 3 - ((n - min) / span) * (height - 6);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  return (
+    <svg className="kpi-sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+      <polyline fill="none" stroke="var(--primary)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" points={pts} />
+    </svg>
+  );
 }
 
 export default function Dashboard({
+  user,
   onFilterExpenses,
+  onOpenUpload,
+  onOpenExpense,
   onOpenReviewQueue,
   onOpenGstReport,
   onOpenBudgets,
@@ -89,6 +142,7 @@ export default function Dashboard({
   const [warrantySummary, setWarrantySummary] = useState(null);
   const [priceItems, setPriceItems] = useState([]);
   const [subsSummary, setSubsSummary] = useState(null);
+  const [recentExpenses, setRecentExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -96,7 +150,7 @@ export default function Dashboard({
     setLoading(true);
     setError("");
     try {
-      const [data, bStatus, wSummary, pData, sSummary] = await Promise.all([
+      const [data, bStatus, wSummary, pData, sSummary, recentRes] = await Promise.all([
         getAnalyticsSummary({
           from: fromDate,
           to: toDate,
@@ -106,12 +160,16 @@ export default function Dashboard({
         getWarrantySummary().catch(() => null),
         getPriceItems({ limit: 50 }).catch(() => null),
         getSubscriptionsSummary().catch(() => null),
+        listExpenses({ limit: 5 }).catch(() => null),
       ]);
       setSummary(data);
       if (bStatus) setBudgetStatus(bStatus);
       if (wSummary) setWarrantySummary(wSummary);
       if (pData && Array.isArray(pData.items)) setPriceItems(pData.items);
       if (sSummary) setSubsSummary(sSummary);
+      if (recentRes && Array.isArray(recentRes.items)) {
+        setRecentExpenses(recentRes.items.slice(0, 5));
+      }
     } catch (err) {
       setError(err.message || "Failed to load analytics summary.");
     } finally {
@@ -203,17 +261,94 @@ export default function Dashboard({
     return Array.from(map.entries());
   }, [summary?.byPaymentMethod]);
 
+  const greetingName = user?.givenName || user?.firstName || "";
+  const greetingText = greetingName ? `${getGreeting()}, ${greetingName}` : getGreeting();
+  const todayLabel = useMemo(() => formatTodayDate(), []);
+
+  const attentionItems = useMemo(() => {
+    const items = [];
+    const reviewCount = Number(summary?.reviewBacklogCount || 0);
+    if (reviewCount > 0) {
+      items.push({
+        id: "review",
+        icon: "review",
+        tone: "warning",
+        label: `${reviewCount} bill${reviewCount === 1 ? "" : "s"} need review`,
+        cta: "Review now",
+        onClick: onOpenReviewQueue,
+      });
+    }
+    const overdueRefunds = Number(summary?.refunds?.overdueCount || 0);
+    if (overdueRefunds > 0) {
+      items.push({
+        id: "refunds",
+        icon: "refund",
+        tone: "danger",
+        label: `${overdueRefunds} overdue refund${overdueRefunds === 1 ? "" : "s"}`,
+        cta: "View refunds",
+        onClick: () => onFilterExpenses({ refundStatus: "PENDING" }),
+      });
+    }
+    const expiringWarranties = Number(warrantySummary?.expiringWithin30Days || 0);
+    if (expiringWarranties > 0) {
+      items.push({
+        id: "warranty",
+        icon: "warranty",
+        tone: "info",
+        label: `${expiringWarranties} warrant${expiringWarranties === 1 ? "y" : "ies"} expiring within 30 days`,
+        cta: "Open vault",
+        onClick: onOpenWarranty,
+      });
+    }
+    const alertBudgets = (budgetStatus?.budgets || []).filter(
+      (b) => b.status === "EXCEEDED" || b.status === "NEAR"
+    );
+    if (alertBudgets.length > 0) {
+      items.push({
+        id: "budgets",
+        icon: "budgets",
+        tone: "warning",
+        label: `${alertBudgets.length} budget${alertBudgets.length === 1 ? "" : "s"} near or over limit`,
+        cta: "Check budgets",
+        onClick: onOpenBudgets,
+      });
+    }
+    return items;
+  }, [summary, warrantySummary, budgetStatus, onOpenReviewQueue, onFilterExpenses, onOpenWarranty, onOpenBudgets]);
+
   return (
-    <section className="card">
-      <div className="section-header">
-        <div>
-          <h2>Spend Dashboard</h2>
-          <p className="muted">
+    <div className="dashboard-stack">
+      <section className="dashboard-hero card">
+        <div className="dashboard-hero-left">
+          <div className="dashboard-date-kicker">{todayLabel}</div>
+          <h1 className="dashboard-greeting">{greetingText}</h1>
+          <p className="muted" style={{ margin: 0 }}>
             Deterministic spend analytics grouped by currency (Asia/Kolkata dates).
           </p>
         </div>
+        <div className="dashboard-hero-actions">
+          {typeof onOpenUpload === "function" && (
+            <button type="button" className="btn btn-primary" onClick={onOpenUpload}>
+              <Icon name="upload" size={16} />
+              <span>Upload a bill</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={loadSummary}
+            disabled={loading}
+          >
+            {loading ? "Loading..." : "Refresh"}
+          </button>
+        </div>
+      </section>
 
-        <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center" }}>
+      <section className="card">
+        <div className="section-header" style={{ alignItems: "center", marginBottom: "1rem" }}>
+          <h2 style={{ margin: 0, fontSize: "1.05rem" }}>Period &amp; Filters</h2>
+
+          <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center" }}>
           <label htmlFor="dash-preset" className="sr-only">
             Date range preset
           </label>
@@ -265,15 +400,6 @@ export default function Dashboard({
             />
             <span>Include NEEDS_REVIEW</span>
           </label>
-
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={loadSummary}
-            disabled={loading}
-          >
-            {loading ? "Loading..." : "Refresh"}
-          </button>
         </div>
       </div>
 
@@ -300,27 +426,45 @@ export default function Dashboard({
         <p className="muted">No analytics data available.</p>
       ) : (
         <>
-          {currencies.map((curStats) => (
+          {currencies.map((curStats) => {
+            const delta = getDeltaMeta(curStats);
+            const curMonthly = (summary?.byMonth || [])
+              .filter((r) => r.currency === curStats.currency)
+              .map((r) => r.totalSpend);
+            return (
             <div key={curStats.currency} style={{ marginBottom: "1.25rem" }}>
               {currencies.length > 1 && (
                 <h3 style={{ marginBottom: "0.5rem" }}>Currency: {curStats.currency}</h3>
               )}
               <div className="kpi-grid">
                 <div className="kpi-card">
-                  <div className="kpi-label">Net Spend ({curStats.currency})</div>
-                  <div className="kpi-value">
-                    {curStats.currency} {curStats.netSpend ?? curStats.totalSpend}
+                  <div className="kpi-card-top">
+                    <span className="kpi-icon-chip kpi-icon-primary">
+                      <Icon name="expenses" size={16} />
+                    </span>
+                    <div className="kpi-label">Net Spend ({curStats.currency})</div>
+                  </div>
+                  <div className="kpi-value-row">
+                    <div className="kpi-value">
+                      {curStats.currency} {curStats.netSpend ?? curStats.totalSpend}
+                    </div>
+                    <MiniSparkline values={curMonthly} />
                   </div>
                   <div className="kpi-sub">
                     {Number(curStats.creditNotesTotal || 0) > 0
                       ? `Gross ${curStats.currency} ${curStats.grossSpend} − Credits ${curStats.currency} ${curStats.creditNotesTotal} · `
                       : ""}
-                    <span className="delta-chip">{formatDeltaText(curStats)}</span>
+                    <span className={`delta-chip delta-chip-${delta.tone}`}>{delta.text}</span>
                   </div>
                 </div>
 
                 <div className="kpi-card">
-                  <div className="kpi-label">Receipts Included</div>
+                  <div className="kpi-card-top">
+                    <span className="kpi-icon-chip kpi-icon-info">
+                      <Icon name="receipts" size={16} />
+                    </span>
+                    <div className="kpi-label">Receipts Included</div>
+                  </div>
                   <div className="kpi-value">{curStats.expenseCount}</div>
                   <div className="kpi-sub">
                     Prev period: {curStats.previousExpenseCount}
@@ -328,7 +472,12 @@ export default function Dashboard({
                 </div>
 
                 <div className="kpi-card">
-                  <div className="kpi-label">Average Bill</div>
+                  <div className="kpi-card-top">
+                    <span className="kpi-icon-chip kpi-icon-teal">
+                      <Icon name="prices" size={16} />
+                    </span>
+                    <div className="kpi-label">Average Bill</div>
+                  </div>
                   <div className="kpi-value">
                     {curStats.currency} {curStats.averageBill}
                   </div>
@@ -338,7 +487,12 @@ export default function Dashboard({
                 </div>
 
                 <div className="kpi-card">
-                  <div className="kpi-label">Needs Review Backlog</div>
+                  <div className="kpi-card-top">
+                    <span className="kpi-icon-chip kpi-icon-warning">
+                      <Icon name="review" size={16} />
+                    </span>
+                    <div className="kpi-label">Needs Review Backlog</div>
+                  </div>
                   <div className="kpi-value">{summary.reviewBacklogCount}</div>
                   <div className="kpi-sub">
                     <button
@@ -352,7 +506,12 @@ export default function Dashboard({
                 </div>
 
                 <div className="kpi-card">
-                  <div className="kpi-label">Extracted Tax / GST ({curStats.currency})</div>
+                  <div className="kpi-card-top">
+                    <span className="kpi-icon-chip kpi-icon-primary">
+                      <Icon name="gst" size={16} />
+                    </span>
+                    <div className="kpi-label">Extracted Tax / GST ({curStats.currency})</div>
+                  </div>
                   <div className="kpi-value">
                     {curStats.currency} {curStats.totalTax}
                   </div>
@@ -365,7 +524,12 @@ export default function Dashboard({
 
                 {reimbursableByCur.get(curStats.currency) && (
                   <div className="kpi-card">
-                    <div className="kpi-label">Reimbursable ({curStats.currency})</div>
+                    <div className="kpi-card-top">
+                      <span className="kpi-icon-chip kpi-icon-teal">
+                        <Icon name="tag" size={16} />
+                      </span>
+                      <div className="kpi-label">Reimbursable ({curStats.currency})</div>
+                    </div>
                     <div className="kpi-value">
                       {curStats.currency} {reimbursableByCur.get(curStats.currency).totalSpend}
                     </div>
@@ -383,7 +547,12 @@ export default function Dashboard({
 
                 {summary.refunds && (
                   <div className="kpi-card">
-                    <div className="kpi-label">Pending Refunds ({summary.refunds.currency})</div>
+                    <div className="kpi-card-top">
+                      <span className="kpi-icon-chip kpi-icon-warning">
+                        <Icon name="refund" size={16} />
+                      </span>
+                      <div className="kpi-label">Pending Refunds ({summary.refunds.currency})</div>
+                    </div>
                     <div className="kpi-value">
                       {summary.refunds.currency} {summary.refunds.pendingAmount}
                     </div>
@@ -400,7 +569,89 @@ export default function Dashboard({
                 )}
               </div>
             </div>
-          ))}
+            );
+          })}
+
+          <div className="dashboard-two-col">
+            <div className="subcard">
+              <div className="section-header" style={{ marginBottom: "0.75rem" }}>
+                <h3 style={{ margin: 0, fontSize: "1rem" }}>Recent receipts</h3>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => onFilterExpenses({})}
+                >
+                  View all &rarr;
+                </button>
+              </div>
+              {recentExpenses.length === 0 ? (
+                <p className="muted" style={{ margin: 0 }}>
+                  No recent receipts yet. Upload a bill to see it here.
+                </p>
+              ) : (
+                <ul className="recent-list">
+                  {recentExpenses.map((exp) => (
+                    <li key={exp.expenseId} className="recent-item">
+                      <div className="recent-item-left">
+                        <ShopAvatar name={exp.vendorName || "Unknown"} size="sm" />
+                        <div className="recent-item-meta">
+                          <button
+                            type="button"
+                            className="recent-vendor-btn"
+                            onClick={() => onOpenExpense && onOpenExpense(exp.expenseId)}
+                          >
+                            {exp.vendorName || "Unknown vendor"}
+                          </button>
+                          <span className="recent-item-date">
+                            {exp.invoiceDate || exp.createdAt?.slice(0, 10) || "—"}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="recent-item-right">
+                        <span className="recent-item-amount money">
+                          {exp.currency || "INR"} {exp.total ?? "0.00"}
+                        </span>
+                        <StatusBadge status={exp.status} />
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="subcard">
+              <div className="section-header" style={{ marginBottom: "0.75rem" }}>
+                <h3 style={{ margin: 0, fontSize: "1rem" }}>Needs attention</h3>
+              </div>
+              {attentionItems.length === 0 ? (
+                <div className="all-caught-up">
+                  <span className="kpi-icon-chip kpi-icon-teal">
+                    <Icon name="check" size={16} />
+                  </span>
+                  <div>
+                    <strong>All caught up</strong>
+                    <p className="muted" style={{ margin: "2px 0 0" }}>
+                      No overdue refunds, expiring warranties, or review items right now.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <ul className="attention-list">
+                  {attentionItems.map((item) => (
+                    <li key={item.id} className="attention-item">
+                      <span className={`kpi-icon-chip kpi-icon-${item.tone}`}>
+                        <Icon name={item.icon} size={15} />
+                      </span>
+                      <span className="attention-label">{item.label}</span>
+                      <button type="button" className="link-btn" onClick={item.onClick}>
+                        {item.cta} &rarr;
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
 
           {topBudgets.length > 0 && (
             <div className="card" style={{ background: "#f9fafb", marginBottom: "1.25rem" }}>
@@ -607,8 +858,8 @@ export default function Dashboard({
                   ).map(([cur, rows]) => (
                     <AccessibleChart
                       key={`cat-${cur}`}
-                      title={`Spend by Category (${cur}) — click bar to view expenses`}
-                      type="bar"
+                      title={`Spend by Category (${cur}) — click slice to view expenses`}
+                      type="donut"
                       data={rows}
                       labelKey="category"
                       valueKey="totalSpend"
@@ -666,7 +917,7 @@ export default function Dashboard({
                   <AccessibleChart
                     key={`month-${cur}`}
                     title={`Monthly Spend Trend (${cur})`}
-                    type="line"
+                    type="area"
                     data={rows}
                     labelKey="month"
                     valueKey="totalSpend"
@@ -716,6 +967,7 @@ export default function Dashboard({
           )}
         </>
       )}
-    </section>
+      </section>
+    </div>
   );
 }
