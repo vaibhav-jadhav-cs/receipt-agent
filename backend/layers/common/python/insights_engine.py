@@ -9,8 +9,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
-from analytics import fmt_money, ist_today, normalize_currency, to_decimal
-from config import DEFAULT_NEW_VENDOR_LARGE_THRESHOLD, DEFAULT_SPEND_SPIKE_MIN_AMOUNT
+from analytics import compute_budget_statuses, fmt_money, ist_today, normalize_currency, to_decimal
+from config import BUDGET_TOTAL_KEY, DEFAULT_NEW_VENDOR_LARGE_THRESHOLD, DEFAULT_SPEND_SPIKE_MIN_AMOUNT
 from vendor_key import normalize_vendor_key
 
 _ALLOWED_EXPENSE_STATUSES = frozenset({"VALIDATED", "CONFIRMED"})
@@ -350,15 +350,90 @@ def _detect_new_vendor_large(
     return insights
 
 
+def _detect_budget_alerts(
+    raw_expenses: list[dict[str, Any]],
+    budgets: list[dict[str, Any]],
+    *,
+    reference_date: date,
+) -> list[dict[str, Any]]:
+    """
+    Detect monthly budget thresholds (BUDGET_NEAR and BUDGET_EXCEEDED).
+    Uses stable idempotent insightId per (budgetKey, month, type) so dismissed
+    insights remain dismissed, while moving from NEAR to EXCEEDED creates a new insight.
+    """
+    if not budgets:
+        return []
+
+    ym = f"{reference_date.year:04d}-{reference_date.month:02d}"
+    status_report = compute_budget_statuses(
+        budgets,
+        raw_expenses,
+        month_str=ym,
+        reference_date=reference_date,
+    )
+
+    insights: list[dict[str, Any]] = []
+    for row in status_report["budgets"]:
+        b_status = row["status"]
+        if b_status not in ("NEAR", "EXCEEDED"):
+            continue
+
+        bkey = row["budgetKey"]
+        b_slug = "total" if bkey == BUDGET_TOTAL_KEY else _slugify(bkey)
+        cur = row["currency"]
+        label = row["label"]
+
+        if b_status == "EXCEEDED":
+            insight_type = "BUDGET_EXCEEDED"
+            severity = "HIGH"
+            title = f"Budget exceeded: {label} ({ym})"
+            message = (
+                f"{label} spend in {ym} reached {cur} {row['spent']} ({row['percent']}% of "
+                f"your {cur} {row['limit']} budget)."
+            )
+        else:
+            insight_type = "BUDGET_NEAR"
+            severity = "WARNING"
+            title = f"Approaching budget: {label} ({ym})"
+            message = (
+                f"{label} spend in {ym} reached {cur} {row['spent']} ({row['percent']}% of "
+                f"your {cur} {row['limit']} budget; alert threshold {row['alertAtPercent']}%)."
+            )
+
+        insights.append(
+            {
+                "insightId": f"{insight_type}#{ym}#{b_slug}",
+                "type": insight_type,
+                "severity": severity,
+                "data": {
+                    "title": title,
+                    "message": message,
+                    "budgetKey": bkey,
+                    "month": ym,
+                    "currency": cur,
+                    "limit": row["limit"],
+                    "spent": row["spent"],
+                    "remaining": row["remaining"],
+                    "percent": row["percent"],
+                    "alertAtPercent": row["alertAtPercent"],
+                    "unreviewedCount": row["unreviewedCount"],
+                },
+            }
+        )
+
+    return insights
+
+
 def detect_insights(
     raw_expenses: list[dict[str, Any]],
     *,
+    budgets: list[dict[str, Any]] | None = None,
     reference_date: date | None = None,
     spend_spike_min_amount: Decimal = DEFAULT_SPEND_SPIKE_MIN_AMOUNT,
     new_vendor_large_threshold: Decimal = DEFAULT_NEW_VENDOR_LARGE_THRESHOLD,
 ) -> list[dict[str, Any]]:
     """
-    Run all deterministic Step 5 insight detectors over VALIDATED and CONFIRMED expenses.
+    Run all deterministic insight detectors over VALIDATED and CONFIRMED expenses.
     """
     ref_date = reference_date or ist_today()
     records: list[dict[str, Any]] = []
@@ -411,4 +486,12 @@ def detect_insights(
             threshold=new_vendor_large_threshold,
         )
     )
+    if budgets:
+        detected.extend(
+            _detect_budget_alerts(
+                raw_expenses,
+                budgets,
+                reference_date=ref_date,
+            )
+        )
     return detected

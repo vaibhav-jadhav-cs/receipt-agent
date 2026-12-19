@@ -13,7 +13,14 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from config import DEFAULT_CURRENCY, GST_DISCLAIMER, INCLUDED_ANALYTICS_STATUSES, IST_TIMEZONE_NAME
+from config import (
+    BUDGET_TOTAL_KEY,
+    DEFAULT_BUDGET_ALERT_PERCENT,
+    DEFAULT_CURRENCY,
+    GST_DISCLAIMER,
+    INCLUDED_ANALYTICS_STATUSES,
+    IST_TIMEZONE_NAME,
+)
 
 try:
     IST_TZ = ZoneInfo(IST_TIMEZONE_NAME)
@@ -309,6 +316,13 @@ def compute_analytics_summary(
     vendor_counts: dict[tuple[str, str], int] = defaultdict(int)
     vendor_labels: dict[tuple[str, str], str] = {}
 
+    tag_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    tag_counts: dict[tuple[str, str], int] = defaultdict(int)
+    type_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    type_counts: dict[tuple[str, str], int] = defaultdict(int)
+    reimb_sums: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    reimb_counts: dict[str, int] = defaultdict(int)
+
     uncategorised_in_period = 0
 
     for exp in included:
@@ -342,6 +356,24 @@ def compute_analytics_summary(
         vendor_sums[(cur, vkey)] += total_dec
         vendor_counts[(cur, vkey)] += 1
         vendor_labels[(cur, vkey)] = vname
+
+        seen_exp_tags: set[str] = set()
+        for raw_tag in exp.get("tags") or []:
+            if isinstance(raw_tag, str) and raw_tag.strip():
+                t_norm = raw_tag.strip()
+                if t_norm not in seen_exp_tags:
+                    seen_exp_tags.add(t_norm)
+                    tag_sums[(cur, t_norm)] += total_dec
+                    tag_counts[(cur, t_norm)] += 1
+
+        raw_type = str(exp.get("expenseType") or "").strip().upper()
+        exp_type = raw_type if raw_type in ("BUSINESS", "PERSONAL") else "UNSET"
+        type_sums[(cur, exp_type)] += total_dec
+        type_counts[(cur, exp_type)] += 1
+
+        if bool(exp.get("reimbursable", False)):
+            reimb_sums[cur] += total_dec
+            reimb_counts[cur] += 1
 
     for exp in prev_included:
         cur = normalize_currency(exp.get("currency"))
@@ -450,6 +482,50 @@ def compute_analytics_summary(
         int(global_backlog_count) if global_backlog_count is not None else excluded_review,
     )
 
+    by_tag: list[dict[str, Any]] = []
+    for cur in all_currencies:
+        cur_tags = [
+            ((cur_k, tag), total_dec)
+            for (cur_k, tag), total_dec in tag_sums.items()
+            if cur_k == cur
+        ]
+        cur_tags.sort(key=lambda kv: (-kv[1], kv[0][1]))
+        for (cur_k, tag), total_dec in cur_tags[:10]:
+            cnt = tag_counts[(cur_k, tag)]
+            by_tag.append(
+                {
+                    "currency": cur_k,
+                    "tag": tag,
+                    "totalSpend": fmt_money(total_dec),
+                    "count": cnt,
+                    "averageBill": fmt_money(total_dec / Decimal(cnt)),
+                }
+            )
+
+    _type_order = {"BUSINESS": 0, "PERSONAL": 1, "UNSET": 2}
+    by_type = [
+        {
+            "currency": cur,
+            "type": exp_type,
+            "totalSpend": fmt_money(total_dec),
+            "count": type_counts[(cur, exp_type)],
+            "averageBill": fmt_money(total_dec / Decimal(type_counts[(cur, exp_type)])),
+        }
+        for (cur, exp_type), total_dec in sorted(
+            type_sums.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), _type_order.get(kv[0][1], 9)),
+        )
+    ]
+
+    reimbursable_total = [
+        {
+            "currency": cur,
+            "totalSpend": fmt_money(reimb_sums[cur]),
+            "count": reimb_counts[cur],
+        }
+        for cur in all_currencies
+    ]
+
     return {
         "period": {"from": from_date, "to": to_date},
         "previousPeriod": {"from": prev_from, "to": prev_to},
@@ -466,6 +542,13 @@ def compute_analytics_summary(
         "byMonth": by_month,
         "byWeek": by_week,
         "topVendors": top_vendors,
+        "byTag": by_tag,
+        "tagOverlapNote": True,
+        "byTagOverlapMessage": (
+            "Expenses with multiple tags are counted in each tag total, so tag totals can exceed overall spend."
+        ),
+        "byType": by_type,
+        "reimbursableTotal": reimbursable_total,
     }
 
 
@@ -736,4 +819,136 @@ def compare_expense_periods(
         "excludedNeedsReviewCount": {"periodA": excluded_a, "periodB": excluded_b},
         "comparisons": comparisons,
         "breakdown": breakdown[:25],
+    }
+
+
+def compute_budget_statuses(
+    budgets: list[dict[str, Any]],
+    month_expenses: list[dict[str, Any]],
+    *,
+    month_str: str,
+    reference_date: date | None = None,
+) -> dict[str, Any]:
+    """
+    Compute deterministic monthly budget usage, remaining amount, status
+    (OK | NEAR | EXCEEDED), excluded unreviewed count, and current-month run-rate projection.
+    Uses identical VALIDATED + CONFIRMED inclusion rules as analytics and never mixes currencies.
+    """
+    from_date, to_date = month_range(month_str)
+    # Guard date boundaries defensively in case caller passes unfiltered expenses
+    in_month = [
+        exp
+        for exp in month_expenses
+        if isinstance(exp.get("invoiceDate"), str)
+        and from_date <= exp["invoiceDate"][:10] <= to_date
+    ]
+    included, excluded_review = filter_expenses_for_analytics(
+        in_month, include_unreviewed=False
+    )
+
+    total_spent: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    cat_spent: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    for exp in included:
+        cur = normalize_currency(exp.get("currency"))
+        amt = to_decimal(exp.get("total")) or Decimal("0")
+        cat = str(exp.get("category") or "").strip() or "Uncategorised"
+        total_spent[cur] += amt
+        cat_spent[(cur, cat)] += amt
+
+    total_unreviewed: dict[str, int] = defaultdict(int)
+    cat_unreviewed: dict[tuple[str, str], int] = defaultdict(int)
+    for exp in in_month:
+        if str(exp.get("status") or "").upper() == "NEEDS_REVIEW":
+            cur = normalize_currency(exp.get("currency"))
+            cat = str(exp.get("category") or "").strip() or "Uncategorised"
+            total_unreviewed[cur] += 1
+            cat_unreviewed[(cur, cat)] += 1
+
+    today_ist = reference_date or ist_today()
+    current_ym = f"{today_ist.year:04d}-{today_ist.month:02d}"
+    is_current_month = month_str == current_ym
+    days_in_month = calendar.monthrange(today_ist.year, today_ist.month)[1]
+    elapsed_days = max(1, today_ist.day)
+
+    rows: list[dict[str, Any]] = []
+    for budget in budgets:
+        bkey = str(budget.get("budgetKey") or "").strip()
+        if not bkey:
+            continue
+        limit_dec = to_decimal(budget.get("monthlyLimit"))
+        if limit_dec is None or limit_dec <= Decimal("0"):
+            continue
+
+        cur = normalize_currency(budget.get("currency"))
+        alert_pct_raw = budget.get("alertAtPercent")
+        alert_pct_int = (
+            int(alert_pct_raw)
+            if alert_pct_raw is not None and not isinstance(alert_pct_raw, bool)
+            else DEFAULT_BUDGET_ALERT_PERCENT
+        )
+        alert_pct_dec = Decimal(alert_pct_int)
+
+        spent_dec = (
+            total_spent[cur] if bkey == BUDGET_TOTAL_KEY else cat_spent[(cur, bkey)]
+        )
+        unrev_cnt = (
+            total_unreviewed[cur]
+            if bkey == BUDGET_TOTAL_KEY
+            else cat_unreviewed[(cur, bkey)]
+        )
+
+        exact_pct = (spent_dec / limit_dec) * Decimal("100")
+        pct_display = exact_pct.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        if exact_pct >= Decimal("100"):
+            budget_status = "EXCEEDED"
+        elif exact_pct >= alert_pct_dec:
+            budget_status = "NEAR"
+        else:
+            budget_status = "OK"
+
+        remaining_dec = limit_dec - spent_dec
+        projected_str: str | None = None
+        if is_current_month:
+            projected_dec = (spent_dec / Decimal(elapsed_days)) * Decimal(days_in_month)
+            projected_str = fmt_money(projected_dec)
+
+        rows.append(
+            {
+                "budgetKey": bkey,
+                "label": "All Categories (Total)" if bkey == BUDGET_TOTAL_KEY else bkey,
+                "currency": cur,
+                "limit": fmt_money(limit_dec),
+                "spent": fmt_money(spent_dec),
+                "remaining": fmt_money(remaining_dec),
+                "percent": int(pct_display) if pct_display % 1 == 0 else float(pct_display),
+                "alertAtPercent": alert_pct_int,
+                "status": budget_status,
+                "unreviewedCount": unrev_cnt,
+                "projectedMonthEnd": projected_str,
+                "isProjection": is_current_month,
+                "projectionLabel": (
+                    f"Run-rate estimate ({elapsed_days}/{days_in_month} days elapsed)"
+                    if is_current_month
+                    else None
+                ),
+            }
+        )
+
+    rows.sort(
+        key=lambda r: (
+            0 if r["budgetKey"] == BUDGET_TOTAL_KEY else 1,
+            -float(r["percent"]),
+            str(r["budgetKey"]).lower(),
+        )
+    )
+    return {
+        "month": month_str,
+        "period": {"from": from_date, "to": to_date},
+        "budgets": rows,
+        "excludedNeedsReviewCount": excluded_review,
+        "unreviewedNotice": _review_exclusion_message(excluded_review),
+        "spentDefinition": (
+            "Spent includes VALIDATED and CONFIRMED expenses only; NEEDS_REVIEW items are excluded."
+        ),
     }

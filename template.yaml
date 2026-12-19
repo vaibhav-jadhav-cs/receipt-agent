@@ -357,6 +357,24 @@ Resources:
         - AttributeName: insightId
           KeyType: RANGE
 
+  BudgetsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-budgets"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: budgetKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: budgetKey
+          KeyType: RANGE
+
   # ---------------------------------------------------------------------------
   # Authentication: Amazon Cognito User Pool & App Client (no client secret)
   # ---------------------------------------------------------------------------
@@ -410,6 +428,7 @@ Resources:
         AllowMethods:
           - GET
           - POST
+          - PUT
           - PATCH
           - DELETE
           - OPTIONS
@@ -550,7 +569,9 @@ Resources:
     Properties:
       FunctionName: !Sub "receipt-agent-${Environment}-list-expenses"
       CodeUri: backend/functions/list_expenses/
-      Description: Query caller expenses with optional status, category, and categorySource filters.
+      Timeout: 15
+      MemorySize: 512
+      Description: Search, filter, paginate user expenses and list distinct user tags.
       Environment:
         Variables:
           EXPENSES_TABLE: !Ref ExpensesTable
@@ -561,13 +582,23 @@ Resources:
               Effect: Allow
               Action:
                 - dynamodb:Query
-              Resource: !GetAtt ExpensesTable.Arn
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
       Events:
         ListExpenses:
           Type: HttpApi
           Properties:
             ApiId: !Ref ReceiptApi
             Path: /expenses
+            Method: GET
+        ListTags:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /tags
             Method: GET
 
   ReviewApiFunction:
@@ -645,6 +676,12 @@ Resources:
           Properties:
             ApiId: !Ref ReceiptApi
             Path: /expenses/recategorize
+            Method: POST
+        BulkOrganiseExpenses:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/bulk
             Method: POST
 
   CategoriesApiFunction:
@@ -730,6 +767,8 @@ Resources:
               Effect: Allow
               Action:
                 - dynamodb:Query
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
               Resource:
                 - !GetAtt ExpensesTable.Arn
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
@@ -895,6 +934,7 @@ Resources:
         Variables:
           EXPENSES_TABLE: !Ref ExpensesTable
           INSIGHTS_TABLE: !Ref InsightsTable
+          BUDGETS_TABLE: !Ref BudgetsTable
           USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
           SPEND_SPIKE_MIN_AMOUNT: !Ref SpendSpikeMinAmount
           NEW_VENDOR_LARGE_THRESHOLD: !Ref NewVendorLargeThreshold
@@ -909,6 +949,11 @@ Resources:
               Resource:
                 - !GetAtt ExpensesTable.Arn
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowReadBudgetsForInsights
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt BudgetsTable.Arn
             - Sid: AllowReadWriteInsights
               Effect: Allow
               Action:
@@ -946,6 +991,69 @@ Resources:
             Schedule: "cron(30 18 * * ? *)"
             Description: Run deterministic insights detector nightly at 00:00 Asia/Kolkata.
             Enabled: true
+
+  BudgetsApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-budgets-api"
+      CodeUri: backend/functions/budgets_api/
+      Timeout: 15
+      MemorySize: 256
+      Description: Monthly per-category and __TOTAL__ budget CRUD and deterministic status evaluation.
+      Environment:
+        Variables:
+          BUDGETS_TABLE: !Ref BudgetsTable
+          CATEGORIES_TABLE: !Ref CategoriesTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowManageUserBudgets
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt BudgetsTable.Arn
+            - Sid: AllowReadSeedCategoriesForBudgetValidation
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:PutItem
+              Resource: !GetAtt CategoriesTable.Arn
+            - Sid: AllowReadExpensesByDateForBudgetStatus
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+      Events:
+        GetBudgets:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /budgets
+            Method: GET
+        UpsertBudget:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /budgets/{budgetKey}
+            Method: PUT
+        DeleteBudget:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /budgets/{budgetKey}
+            Method: DELETE
+        GetBudgetStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /budgets/status
+            Method: GET
 
   MarkUploadedFunction:
     Type: AWS::Serverless::Function
@@ -1324,6 +1432,10 @@ Outputs:
   InsightsTableName:
     Description: DynamoDB Insights table name
     Value: !Ref InsightsTable
+
+  BudgetsTableName:
+    Description: DynamoDB Budgets table name
+    Value: !Ref BudgetsTable
 
   Region:
     Description: AWS deployment region

@@ -225,3 +225,31 @@ Re-parse archived S3 Textract JSON (`processed/{userId}/{receiptId}/textract.jso
 .\.venv\Scripts\python.exe scripts\backfill_tax_breakup.py --user-id <COGNITO_SUB> --profile receipt-dev --region us-east-1
 ```
 Pass `--apply` only after reviewing the dry-run summary to write updates to DynamoDB.
+
+---
+
+## Feature 2: Organise, Search & Filters, Analytics Extensions, and Monthly Budgets
+
+### 1. Organising Expenses (`PATCH /expenses/{id}`, `POST /expenses/bulk`, `GET /tags`)
+- **Fields on `Expenses`:**
+  - `tags`: up to `10` normalized unique tags (`1–30` chars; NFKC normalized, lowercased, collapsed spaces; Unicode letters/combining marks/digits, spaces, `-`, `_`; emojis & punctuation rejected).
+  - `notes`: up to `500` chars plain text (control chars except newline rejected). Only `"notes changed"` is recorded in `editHistory` so raw notes text is never duplicated. Never rendered via `dangerouslySetInnerHTML` and never passed to any LLM.
+  - `expenseType`: `BUSINESS`, `PERSONAL`, or `null` (`Unset` in UI).
+  - `clientProject`: plain text up to `60` chars.
+  - `reimbursable`: boolean (`false` default).
+- **Bulk actions (`POST /expenses/bulk`):** accepts up to `50` `ids` with idempotent `addTags`, `removeTags`, `expenseType`, and `reimbursable`, optimistic locking with one automatic retry, returning per-ID statuses (`ok`, `not_found`, `conflict`, `invalid`).
+- **Tags autocomplete (`GET /tags`):** aggregates distinct tag counts across up to the `5,000` most recent expenses (setting `capped: true` when reached) and caches per user in Lambda memory for `60 s`.
+
+### 2. Search & Filters (`GET /expenses`)
+- Supports `q` (case-insensitive Unicode NFKC + `casefold` substring search over vendor, notes, tags, client/project, invoice number, and line item descriptions — works with English & Hindi), repeatable `tag` (`AND`), `type`, `reimbursable`, `category`, `status`, `from`, `to`, `minAmount`, `maxAmount`, `limit` (`1–100`, default `25`), and stable opaque keyset `cursor`.
+- **Search limits:** Reads at most **`5,000` items per request** cleanly from DynamoDB without modifying existing GSIs; if more exist, returns `truncated: true` with guidance to narrow the date range. No stored `searchText` field is used.
+
+### 3. Analytics & Exports Extensions
+- `GET /analytics/summary` now returns `byTag` (top 10 per currency, with `tagOverlapNote: true` noting multi-tagged bills count toward each tag), `byType` (`BUSINESS`, `PERSONAL`, `UNSET`), and per-currency `reimbursableTotal`.
+- CSV and Excel (`Expenses` sheet) include `Type`, `Tags`, `Client/Project`, `Reimbursable`, and a separate `Notes` column (all formula-injection safe), plus `By type` and `By tag` summary blocks on the `Summary` sheet.
+
+### 4. Monthly Budgets (`Budgets` Table, `/budgets`, `/budgets/status`, Insights)
+- **Limits:** Up to `30` budgets per user keyed by category name or `"__TOTAL__"`, with `monthlyLimit > 0` (2 decimals), `currency` (default `INR`), and `alertAtPercent` (`50–99`, default `80`).
+- **How "Spent" Is Defined:** `spent` sums only `VALIDATED` and `CONFIRMED` expenses inside the selected `YYYY-MM` month (`Asia/Kolkata` boundaries) matching that budget's currency (never mixes currencies). Excluded `NEEDS_REVIEW` expenses are counted in `unreviewedCount` / `excludedNeedsReviewCount`.
+- **Projections:** `projectedMonthEnd` is calculated using simple daily run-rate (`spent / elapsedDays * daysInMonth`) **for the current month only** (returned `null` for past/future months) and is explicitly labelled as an estimate.
+- **Budget Insights:** `compute_insights` (nightly + `POST /insights/refresh`) deterministically creates idempotent `BUDGET_NEAR` (`>= alertAtPercent`) and `BUDGET_EXCEEDED` (`>= 100%`) insights keyed per `(budgetKey, month, type)`. Dismissed insights stay dismissed, while crossing from `NEAR` to `EXCEEDED` raises a new `BUDGET_EXCEEDED` insight. Email alert delivery is marked as an extension point in `compute_insights/app.py`.

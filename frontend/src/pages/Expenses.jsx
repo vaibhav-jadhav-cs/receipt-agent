@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  bulkOrganiseExpenses,
   getCategories,
   listExpenses,
+  listTags,
   recategorizeExpenses,
   updateExpense,
 } from "../api/client";
@@ -9,7 +11,33 @@ import CategoryBadge from "../components/CategoryBadge";
 import RecategorizeDialog from "../components/RecategorizeDialog";
 
 const STATUS_OPTIONS = ["ALL", "NEEDS_REVIEW", "VALIDATED", "CONFIRMED"];
+const TYPE_OPTIONS = ["ALL", "BUSINESS", "PERSONAL", "UNSET"];
+const REIMB_OPTIONS = [
+  { value: "ALL", label: "All" },
+  { value: "true", label: "Reimbursable only" },
+  { value: "false", label: "Non-reimbursable" },
+];
 const SOURCE_OPTIONS = ["ALL", "RULE", "AGENT", "USER"];
+
+function readFiltersFromUrl() {
+  if (typeof window === "undefined") return {};
+  const params = new URLSearchParams(window.location.search);
+  return {
+    q: params.get("q") || "",
+    tags: params.getAll("tag").filter(Boolean),
+    type: params.get("type") || "ALL",
+    reimbursable: params.get("reimbursable") || "ALL",
+    status: params.get("status") || "ALL",
+    category: params.get("category") || "ALL",
+    source: params.get("categorySource") || "ALL",
+    vendor: params.get("vendor") || "",
+    from: params.get("from") || "",
+    to: params.get("to") || "",
+    minAmount: params.get("minAmount") || "",
+    maxAmount: params.get("maxAmount") || "",
+    missingTaxBreakup: params.get("missingTaxBreakup") === "true",
+  };
+}
 
 function sumTotalsByCurrency(expenses) {
   const buckets = new Map();
@@ -37,53 +65,196 @@ function sumTotalsByCurrency(expenses) {
   });
 }
 
+function TypeBadge({ type }) {
+  if (type === "BUSINESS") {
+    return <span className="type-badge type-business">BUSINESS</span>;
+  }
+  if (type === "PERSONAL") {
+    return <span className="type-badge type-personal">PERSONAL</span>;
+  }
+  return <span className="type-badge type-unset">Unset</span>;
+}
+
 export default function Expenses({
   onSelectReceipt,
   onOpenReview,
   onCountsChange,
   initialFilter,
 }) {
-  const [expenses, setExpenses] = useState([]);
-  const [categories, setCategories] = useState([]);
-  const [statusFilter, setStatusFilter] = useState("ALL");
-  const [categoryFilter, setCategoryFilter] = useState(initialFilter?.category || "ALL");
-  const [sourceFilter, setSourceFilter] = useState("ALL");
-  const [vendorFilter, setVendorFilter] = useState(initialFilter?.vendor || "");
-  const [missingTaxBreakup, setMissingTaxBreakup] = useState(
-    Boolean(initialFilter?.missingTaxBreakup)
+  const urlInit = useMemo(() => readFiltersFromUrl(), []);
+
+  const [searchInput, setSearchInput] = useState(initialFilter?.q ?? urlInit.q ?? "");
+  const [debouncedQ, setDebouncedQ] = useState(initialFilter?.q ?? urlInit.q ?? "");
+  const [tagsFilter, setTagsFilter] = useState(initialFilter?.tags ?? urlInit.tags ?? []);
+  const [tagInputFilter, setTagInputFilter] = useState("");
+  const [typeFilter, setTypeFilter] = useState(initialFilter?.type || urlInit.type || "ALL");
+  const [reimbFilter, setReimbFilter] = useState(
+    initialFilter?.reimbursable || urlInit.reimbursable || "ALL"
   );
+  const [statusFilter, setStatusFilter] = useState(initialFilter?.status || urlInit.status || "ALL");
+  const [categoryFilter, setCategoryFilter] = useState(
+    initialFilter?.category || urlInit.category || "ALL"
+  );
+  const [sourceFilter, setSourceFilter] = useState(urlInit.source || "ALL");
+  const [vendorFilter, setVendorFilter] = useState(initialFilter?.vendor ?? urlInit.vendor ?? "");
+  const [fromDate, setFromDate] = useState(initialFilter?.from || urlInit.from || "");
+  const [toDate, setToDate] = useState(initialFilter?.to || urlInit.to || "");
+  const [minAmount, setMinAmount] = useState(urlInit.minAmount || "");
+  const [maxAmount, setMaxAmount] = useState(urlInit.maxAmount || "");
+  const [missingTaxBreakup, setMissingTaxBreakup] = useState(
+    Boolean(initialFilter?.missingTaxBreakup ?? urlInit.missingTaxBreakup)
+  );
+
+  const [expenses, setExpenses] = useState([]);
+  const [totalMatches, setTotalMatches] = useState(0);
+  const [nextCursor, setNextCursor] = useState(null);
+  const [truncated, setTruncated] = useState(false);
+  const [truncatedMsg, setTruncatedMsg] = useState("");
+  const [categories, setCategories] = useState([]);
+  const [availableTags, setAvailableTags] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [savingId, setSavingId] = useState("");
+
+  // Selection & bulk bar state
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [bulkAddTag, setBulkAddTag] = useState("");
+  const [bulkRemoveTag, setBulkRemoveTag] = useState("");
+  const [bulkType, setBulkType] = useState("");
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkSummary, setBulkSummary] = useState(null);
+
+  // Organise drawer/modal state
+  const [organiseTarget, setOrganiseTarget] = useState(null);
+  const [orgTags, setOrgTags] = useState([]);
+  const [orgTagInput, setOrgTagInput] = useState("");
+  const [orgNotes, setOrgNotes] = useState("");
+  const [orgType, setOrgType] = useState("");
+  const [orgClientProject, setOrgClientProject] = useState("");
+  const [orgReimbursable, setOrgReimbursable] = useState(false);
+  const [orgSaving, setOrgSaving] = useState(false);
+
   const [recatPrompt, setRecatPrompt] = useState(null);
   const [recatBusy, setRecatBusy] = useState(false);
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
 
+  // Debounce search query input (300ms)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQ(searchInput);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  // Apply external initialFilter navigation from Dashboard/Export
   useEffect(() => {
     if (!initialFilter) return;
     setCategoryFilter(initialFilter.category || "ALL");
     setVendorFilter(initialFilter.vendor || "");
     setStatusFilter(initialFilter.status || "ALL");
+    setTypeFilter(initialFilter.type || "ALL");
+    setTagsFilter(Array.isArray(initialFilter.tags) ? initialFilter.tags : []);
+    setReimbFilter(initialFilter.reimbursable || "ALL");
+    setFromDate(initialFilter.from || "");
+    setToDate(initialFilter.to || "");
+    setSearchInput(initialFilter.q || "");
+    setDebouncedQ(initialFilter.q || "");
     setSourceFilter("ALL");
     setMissingTaxBreakup(Boolean(initialFilter.missingTaxBreakup));
   }, [initialFilter]);
+
+  // Sync active filters to URL query params so view is bookmarkable
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams();
+    params.set("page", "expenses");
+    if (debouncedQ.trim()) params.set("q", debouncedQ.trim());
+    for (const t of tagsFilter) params.append("tag", t);
+    if (typeFilter && typeFilter !== "ALL") params.set("type", typeFilter);
+    if (reimbFilter && reimbFilter !== "ALL") params.set("reimbursable", reimbFilter);
+    if (statusFilter && statusFilter !== "ALL") params.set("status", statusFilter);
+    if (categoryFilter && categoryFilter !== "ALL") params.set("category", categoryFilter);
+    if (sourceFilter && sourceFilter !== "ALL") params.set("categorySource", sourceFilter);
+    if (vendorFilter.trim()) params.set("vendor", vendorFilter.trim());
+    if (fromDate) params.set("from", fromDate);
+    if (toDate) params.set("to", toDate);
+    if (minAmount.trim()) params.set("minAmount", minAmount.trim());
+    if (maxAmount.trim()) params.set("maxAmount", maxAmount.trim());
+    if (missingTaxBreakup) params.set("missingTaxBreakup", "true");
+    window.history.replaceState(null, "", `?${params.toString()}`);
+  }, [
+    debouncedQ,
+    tagsFilter,
+    typeFilter,
+    reimbFilter,
+    statusFilter,
+    categoryFilter,
+    sourceFilter,
+    vendorFilter,
+    fromDate,
+    toDate,
+    minAmount,
+    maxAmount,
+    missingTaxBreakup,
+  ]);
+
+  const refreshMetadata = useCallback(async () => {
+    try {
+      const [catRes, tagRes] = await Promise.all([getCategories(), listTags()]);
+      setCategories(catRes.categories || []);
+      setAvailableTags(tagRes.tags || []);
+    } catch {
+      // Non-fatal metadata fetch failure.
+    }
+  }, []);
+
+  const buildQueryOpts = useCallback(
+    (cursorVal = null) => ({
+      q: debouncedQ,
+      tags: tagsFilter,
+      type: typeFilter,
+      reimbursable: reimbFilter,
+      status: statusFilter,
+      category: categoryFilter,
+      categorySource: sourceFilter,
+      vendor: vendorFilter,
+      from: fromDate,
+      to: toDate,
+      minAmount,
+      maxAmount,
+      missingTaxBreakup,
+      limit: 25,
+      ...(cursorVal ? { cursor: cursorVal } : {}),
+    }),
+    [
+      debouncedQ,
+      tagsFilter,
+      typeFilter,
+      reimbFilter,
+      statusFilter,
+      categoryFilter,
+      sourceFilter,
+      vendorFilter,
+      fromDate,
+      toDate,
+      minAmount,
+      maxAmount,
+      missingTaxBreakup,
+    ]
+  );
 
   const fetchExpenses = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [data, catRes] = await Promise.all([
-        listExpenses({
-          status: statusFilter,
-          category: categoryFilter,
-          categorySource: sourceFilter,
-          vendor: vendorFilter,
-          missingTaxBreakup,
-        }),
-        getCategories(),
-      ]);
+      const [data] = await Promise.all([listExpenses(buildQueryOpts()), refreshMetadata()]);
       setExpenses(data.expenses || []);
-      setCategories(catRes.categories || []);
+      setTotalMatches(data.total ?? (data.expenses || []).length);
+      setNextCursor(data.cursor || data.nextToken || null);
+      setTruncated(Boolean(data.truncated));
+      setTruncatedMsg(data.truncatedMessage || "");
+      setSelectedIds([]);
       if (typeof onCountsChange === "function" && data.counts) {
         onCountsChange(data.counts);
       }
@@ -92,13 +263,231 @@ export default function Expenses({
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, categoryFilter, sourceFilter, vendorFilter, missingTaxBreakup, onCountsChange]);
+  }, [buildQueryOpts, refreshMetadata, onCountsChange]);
 
   useEffect(() => {
     fetchExpenses();
   }, [fetchExpenses]);
 
+  async function handleLoadMore() {
+    if (!nextCursor) return;
+    setLoadingMore(true);
+    setError("");
+    try {
+      const data = await listExpenses(buildQueryOpts(nextCursor));
+      setExpenses((prev) => [...prev, ...(data.expenses || [])]);
+      setNextCursor(data.cursor || data.nextToken || null);
+    } catch (err) {
+      setError(err.message || "Failed to load more expenses.");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  function clearAllFilters() {
+    setSearchInput("");
+    setDebouncedQ("");
+    setTagsFilter([]);
+    setTagInputFilter("");
+    setTypeFilter("ALL");
+    setReimbFilter("ALL");
+    setStatusFilter("ALL");
+    setCategoryFilter("ALL");
+    setSourceFilter("ALL");
+    setVendorFilter("");
+    setFromDate("");
+    setToDate("");
+    setMinAmount("");
+    setMaxAmount("");
+    setMissingTaxBreakup(false);
+  }
+
+  function addTagToFilter(raw) {
+    const t = raw.trim().toLowerCase();
+    if (!t) return;
+    setTagsFilter((prev) => (prev.includes(t) ? prev : [...prev, t]));
+    setTagInputFilter("");
+  }
+
+  const activeFilterChips = useMemo(() => {
+    const chips = [];
+    if (debouncedQ.trim()) {
+      chips.push({ key: "q", label: `Search: ${debouncedQ.trim()}`, clear: () => { setSearchInput(""); setDebouncedQ(""); } });
+    }
+    for (const t of tagsFilter) {
+      chips.push({
+        key: `tag-${t}`,
+        label: `Tag: ${t}`,
+        clear: () => setTagsFilter((prev) => prev.filter((x) => x !== t)),
+      });
+    }
+    if (typeFilter !== "ALL") {
+      chips.push({ key: "type", label: `Type: ${typeFilter}`, clear: () => setTypeFilter("ALL") });
+    }
+    if (reimbFilter !== "ALL") {
+      chips.push({
+        key: "reimb",
+        label: reimbFilter === "true" ? "Reimbursable: Yes" : "Reimbursable: No",
+        clear: () => setReimbFilter("ALL"),
+      });
+    }
+    if (statusFilter !== "ALL") {
+      chips.push({ key: "status", label: `Status: ${statusFilter}`, clear: () => setStatusFilter("ALL") });
+    }
+    if (categoryFilter !== "ALL") {
+      chips.push({
+        key: "cat",
+        label: `Category: ${categoryFilter === "__UNCATEGORISED__" ? "Uncategorised" : categoryFilter}`,
+        clear: () => setCategoryFilter("ALL"),
+      });
+    }
+    if (sourceFilter !== "ALL") {
+      chips.push({ key: "src", label: `Source: ${sourceFilter}`, clear: () => setSourceFilter("ALL") });
+    }
+    if (vendorFilter.trim()) {
+      chips.push({ key: "vendor", label: `Vendor: ${vendorFilter.trim()}`, clear: () => setVendorFilter("") });
+    }
+    if (fromDate || toDate) {
+      chips.push({
+        key: "date",
+        label: `Date: ${fromDate || "..."} to ${toDate || "..."}`,
+        clear: () => { setFromDate(""); setToDate(""); },
+      });
+    }
+    if (minAmount.trim() || maxAmount.trim()) {
+      chips.push({
+        key: "amt",
+        label: `Amount: ${minAmount || "0"} - ${maxAmount || "any"}`,
+        clear: () => { setMinAmount(""); setMaxAmount(""); },
+      });
+    }
+    if (missingTaxBreakup) {
+      chips.push({
+        key: "missingTax",
+        label: "GST breakup missing",
+        clear: () => setMissingTaxBreakup(false),
+      });
+    }
+    return chips;
+  }, [
+    debouncedQ,
+    tagsFilter,
+    typeFilter,
+    reimbFilter,
+    statusFilter,
+    categoryFilter,
+    sourceFilter,
+    vendorFilter,
+    fromDate,
+    toDate,
+    minAmount,
+    maxAmount,
+    missingTaxBreakup,
+  ]);
+
   const totalSummaries = useMemo(() => sumTotalsByCurrency(expenses), [expenses]);
+
+  function toggleRowSelect(eid) {
+    setSelectedIds((prev) =>
+      prev.includes(eid) ? prev.filter((x) => x !== eid) : prev.length < 50 ? [...prev, eid] : prev
+    );
+  }
+
+  function toggleSelectAll() {
+    if (selectedIds.length === Math.min(50, expenses.length) && expenses.length > 0) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(expenses.slice(0, 50).map((e) => e.expenseId));
+    }
+  }
+
+  async function runBulkAction(payload) {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setError("");
+    setBulkSummary(null);
+    try {
+      const res = await bulkOrganiseExpenses({ ids: selectedIds, ...payload });
+      setBulkSummary(res);
+      setBulkAddTag("");
+      setBulkRemoveTag("");
+      await fetchExpenses();
+    } catch (err) {
+      setError(err.message || "Bulk update failed.");
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  function openOrganisePanel(exp) {
+    setOrganiseTarget(exp);
+    setOrgTags(Array.isArray(exp.tags) ? [...exp.tags] : []);
+    setOrgTagInput("");
+    setOrgNotes(exp.notes || "");
+    setOrgType(exp.expenseType || "");
+    setOrgClientProject(exp.clientProject || "");
+    setOrgReimbursable(Boolean(exp.reimbursable));
+    setError("");
+    setInfo("");
+  }
+
+  function addDraftTag() {
+    const cleaned = orgTagInput.trim().toLowerCase().replace(/\s+/g, " ");
+    if (!cleaned) return;
+    if (cleaned.length > 30) {
+      setError("Each tag must be at most 30 characters.");
+      return;
+    }
+    if (orgTags.includes(cleaned)) {
+      setOrgTagInput("");
+      return;
+    }
+    if (orgTags.length >= 10) {
+      setError("At most 10 tags per expense.");
+      return;
+    }
+    setOrgTags((prev) => [...prev, cleaned]);
+    setOrgTagInput("");
+    setError("");
+  }
+
+  async function handleSaveOrganise(event) {
+    event.preventDefault();
+    if (!organiseTarget) return;
+    if (orgNotes.length > 500) {
+      setError("Notes must be 500 characters or fewer.");
+      return;
+    }
+    setOrgSaving(true);
+    setError("");
+    try {
+      const res = await updateExpense(organiseTarget.expenseId, {
+        version: organiseTarget.version || 1,
+        tags: orgTags,
+        notes: orgNotes.trim() || null,
+        expenseType: orgType || null,
+        clientProject: orgClientProject.trim() || null,
+        reimbursable: orgReimbursable,
+      });
+      const updated = res.expense;
+      setExpenses((prev) =>
+        prev.map((item) => (item.expenseId === updated.expenseId ? updated : item))
+      );
+      setOrganiseTarget(null);
+      setInfo(`Updated organisation fields for ${updated.vendorName || updated.expenseId}.`);
+      await refreshMetadata();
+    } catch (err) {
+      if (err.status === 409) {
+        setError("Conflict (409): Expense changed elsewhere. Reloading list.");
+        setOrganiseTarget(null);
+        await fetchExpenses();
+      } else {
+        setError(err.message || "Failed to save organisation fields.");
+      }
+    } finally {
+      setOrgSaving(false);
+    }
+  }
 
   async function handleInlineCategoryChange(expense, newCategory) {
     if (!newCategory || newCategory === expense.category) return;
@@ -115,7 +504,6 @@ export default function Expenses({
         prev.map((item) => (item.expenseId === expense.expenseId ? updated : item))
       );
       if (typeof onCountsChange === "function") {
-        // Refresh counts cleanly after edit
         const refreshed = await listExpenses({ status: "NEEDS_REVIEW", limit: 1 });
         if (refreshed.counts) onCountsChange(refreshed.counts);
       }
@@ -176,9 +564,69 @@ export default function Expenses({
       <div className="section-header">
         <div>
           <h2>Expenses</h2>
-          <p className="muted">Extracted &amp; categorised expenses, newest first.</p>
+          <p className="muted">Search, filter, organise with tags/notes/types, and bulk-edit.</p>
         </div>
-        <div className="button-row" style={{ alignItems: "center", flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={fetchExpenses}
+          disabled={loading}
+        >
+          {loading ? "Refreshing..." : "Refresh"}
+        </button>
+      </div>
+
+      <datalist id="tags-autocomplete-list">
+        {availableTags.map((item) => (
+          <option key={item.tag} value={item.tag}>
+            {item.tag} ({item.count})
+          </option>
+        ))}
+      </datalist>
+
+      {/* Search & Filters */}
+      <div className="card" style={{ background: "#f9fafb", marginBottom: "1rem" }}>
+        <div className="form-two-col">
+          <div className="field">
+            <label htmlFor="expense-search-q">Search</label>
+            <input
+              id="expense-search-q"
+              type="search"
+              placeholder="Search vendor, notes, tags, project, invoice, items..."
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="expense-tag-add">Filter by Tag (AND)</label>
+            <div className="button-row">
+              <input
+                id="expense-tag-add"
+                type="text"
+                list="tags-autocomplete-list"
+                placeholder="Type or choose tag..."
+                value={tagInputFilter}
+                onChange={(e) => setTagInputFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addTagToFilter(tagInputFilter);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => addTagToFilter(tagInputFilter)}
+              >
+                Add Tag
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center", marginTop: "0.75rem" }}>
           <label htmlFor="expense-status-filter" className="muted" style={{ margin: 0 }}>
             Status:
           </label>
@@ -191,6 +639,38 @@ export default function Expenses({
             {STATUS_OPTIONS.map((opt) => (
               <option key={opt} value={opt}>
                 {opt}
+              </option>
+            ))}
+          </select>
+
+          <label htmlFor="expense-type-filter" className="muted" style={{ margin: 0 }}>
+            Type:
+          </label>
+          <select
+            id="expense-type-filter"
+            className="select-input"
+            value={typeFilter}
+            onChange={(e) => setTypeFilter(e.target.value)}
+          >
+            {TYPE_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt === "UNSET" ? "Unset" : opt}
+              </option>
+            ))}
+          </select>
+
+          <label htmlFor="expense-reimb-filter" className="muted" style={{ margin: 0 }}>
+            Reimbursable:
+          </label>
+          <select
+            id="expense-reimb-filter"
+            className="select-input"
+            value={reimbFilter}
+            onChange={(e) => setReimbFilter(e.target.value)}
+          >
+            {REIMB_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
               </option>
             ))}
           </select>
@@ -214,7 +694,7 @@ export default function Expenses({
           </select>
 
           <label htmlFor="expense-source-filter" className="muted" style={{ margin: 0 }}>
-            Source:
+            Cat. Source:
           </label>
           <select
             id="expense-source-filter"
@@ -229,16 +709,52 @@ export default function Expenses({
             ))}
           </select>
 
-          <label htmlFor="expense-vendor-filter" className="muted" style={{ margin: 0 }}>
-            Vendor:
+          <label htmlFor="expense-from" className="muted" style={{ margin: 0 }}>
+            From:
           </label>
           <input
-            id="expense-vendor-filter"
-            type="text"
+            id="expense-from"
+            type="date"
             className="select-input"
-            placeholder="Filter vendor..."
-            value={vendorFilter}
-            onChange={(e) => setVendorFilter(e.target.value)}
+            value={fromDate}
+            onChange={(e) => setFromDate(e.target.value)}
+          />
+
+          <label htmlFor="expense-to" className="muted" style={{ margin: 0 }}>
+            To:
+          </label>
+          <input
+            id="expense-to"
+            type="date"
+            className="select-input"
+            value={toDate}
+            onChange={(e) => setToDate(e.target.value)}
+          />
+
+          <label htmlFor="expense-min-amt" className="muted" style={{ margin: 0 }}>
+            Min:
+          </label>
+          <input
+            id="expense-min-amt"
+            type="text"
+            inputMode="decimal"
+            className="select-input table-input-sm"
+            placeholder="0"
+            value={minAmount}
+            onChange={(e) => setMinAmount(e.target.value)}
+          />
+
+          <label htmlFor="expense-max-amt" className="muted" style={{ margin: 0 }}>
+            Max:
+          </label>
+          <input
+            id="expense-max-amt"
+            type="text"
+            inputMode="decimal"
+            className="select-input table-input-sm"
+            placeholder="Any"
+            value={maxAmount}
+            onChange={(e) => setMaxAmount(e.target.value)}
           />
 
           <label className="checkbox-inline" htmlFor="expense-missing-breakup-filter">
@@ -250,16 +766,27 @@ export default function Expenses({
             />
             <span>GST breakup missing</span>
           </label>
-
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={fetchExpenses}
-            disabled={loading}
-          >
-            {loading ? "Refreshing..." : "Refresh"}
-          </button>
         </div>
+
+        {activeFilterChips.length > 0 && (
+          <div className="filter-chip-row" style={{ marginTop: "0.75rem" }}>
+            {activeFilterChips.map((chip) => (
+              <span key={chip.key} className="tag-chip">
+                {chip.label}
+                <button
+                  type="button"
+                  aria-label={`Remove filter ${chip.label}`}
+                  onClick={chip.clear}
+                >
+                  &times;
+                </button>
+              </span>
+            ))}
+            <button type="button" className="btn btn-secondary btn-sm" onClick={clearAllFilters}>
+              Clear all
+            </button>
+          </div>
+        )}
       </div>
 
       <RecategorizeDialog
@@ -269,15 +796,235 @@ export default function Expenses({
         onDismiss={() => setRecatPrompt(null)}
       />
 
+      {organiseTarget && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="organise-dialog-title"
+        >
+          <div className="card modal-card">
+            <h3 id="organise-dialog-title" style={{ marginTop: 0 }}>
+              Organise: {organiseTarget.vendorName || organiseTarget.expenseId}
+            </h3>
+            <form onSubmit={handleSaveOrganise} className="form-stack">
+              <div className="field">
+                <label htmlFor="org-tag-input">Tags (max 10, 1–30 chars)</label>
+                <div className="button-row">
+                  <input
+                    id="org-tag-input"
+                    type="text"
+                    list="tags-autocomplete-list"
+                    placeholder="Add tag..."
+                    value={orgTagInput}
+                    onChange={(e) => setOrgTagInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addDraftTag();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={addDraftTag}
+                  >
+                    Add
+                  </button>
+                </div>
+                {orgTags.length > 0 && (
+                  <div className="filter-chip-row">
+                    {orgTags.map((tag) => (
+                      <span key={tag} className="tag-chip">
+                        {tag}
+                        <button
+                          type="button"
+                          aria-label={`Remove tag ${tag}`}
+                          onClick={() => setOrgTags((prev) => prev.filter((x) => x !== tag))}
+                        >
+                          &times;
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <fieldset style={{ border: "1px solid #e5e7eb", borderRadius: "6px", padding: "0.5rem 0.75rem" }}>
+                <legend style={{ fontSize: "0.85rem", fontWeight: 600 }}>Expense Type</legend>
+                <div className="radio-group-row">
+                  {[
+                    { value: "", label: "Unset" },
+                    { value: "BUSINESS", label: "Business" },
+                    { value: "PERSONAL", label: "Personal" },
+                  ].map((opt) => (
+                    <label key={opt.label} className="radio-option">
+                      <input
+                        type="radio"
+                        name="orgExpenseType"
+                        value={opt.value}
+                        checked={orgType === opt.value}
+                        onChange={(e) => setOrgType(e.target.value)}
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+
+              <div className="field">
+                <label htmlFor="org-client-project">Client / Project (max 60 chars)</label>
+                <input
+                  id="org-client-project"
+                  type="text"
+                  maxLength={60}
+                  value={orgClientProject}
+                  onChange={(e) => setOrgClientProject(e.target.value)}
+                />
+              </div>
+
+              <label className="checkbox-inline" htmlFor="org-reimbursable">
+                <input
+                  id="org-reimbursable"
+                  type="checkbox"
+                  checked={orgReimbursable}
+                  onChange={(e) => setOrgReimbursable(e.target.checked)}
+                />
+                <span>Reimbursable expense</span>
+              </label>
+
+              <div className="field">
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <label htmlFor="org-notes">Notes (plain text)</label>
+                  <span className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
+                    {orgNotes.length} / 500 chars
+                  </span>
+                </div>
+                <textarea
+                  id="org-notes"
+                  rows={3}
+                  maxLength={500}
+                  value={orgNotes}
+                  onChange={(e) => setOrgNotes(e.target.value)}
+                />
+              </div>
+
+              <div className="button-row" style={{ justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setOrganiseTarget(null)}
+                  disabled={orgSaving}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={orgSaving}>
+                  {orgSaving ? "Saving..." : "Save Organise"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {selectedIds.length > 0 && (
+        <div className="bulk-bar" role="region" aria-label="Bulk expense actions">
+          <strong>{selectedIds.length} selected</strong>
+          <input
+            type="text"
+            aria-label="Bulk add tag"
+            list="tags-autocomplete-list"
+            className="select-input"
+            placeholder="Tag to add..."
+            value={bulkAddTag}
+            onChange={(e) => setBulkAddTag(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={bulkBusy || !bulkAddTag.trim()}
+            onClick={() => runBulkAction({ addTags: [bulkAddTag.trim()] })}
+          >
+            + Add Tag
+          </button>
+
+          <input
+            type="text"
+            aria-label="Bulk remove tag"
+            list="tags-autocomplete-list"
+            className="select-input"
+            placeholder="Tag to remove..."
+            value={bulkRemoveTag}
+            onChange={(e) => setBulkRemoveTag(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={bulkBusy || !bulkRemoveTag.trim()}
+            onClick={() => runBulkAction({ removeTags: [bulkRemoveTag.trim()] })}
+          >
+            - Remove Tag
+          </button>
+
+          <select
+            aria-label="Bulk expense type"
+            className="select-input"
+            value={bulkType}
+            onChange={(e) => setBulkType(e.target.value)}
+          >
+            <option value="">Set type...</option>
+            <option value="BUSINESS">Business</option>
+            <option value="PERSONAL">Personal</option>
+            <option value="UNSET">Unset</option>
+          </select>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={bulkBusy || !bulkType}
+            onClick={() =>
+              runBulkAction({ expenseType: bulkType === "UNSET" ? null : bulkType })
+            }
+          >
+            Apply Type
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={bulkBusy}
+            onClick={() => runBulkAction({ reimbursable: true })}
+          >
+            Mark Reimbursable
+          </button>
+        </div>
+      )}
+
+      {bulkSummary && (
+        <div className="alert alert-info" role="status">
+          <strong>Bulk result:</strong> {bulkSummary.summary.ok} updated,{" "}
+          {bulkSummary.summary.not_found} not found, {bulkSummary.summary.conflict} conflict,{" "}
+          {bulkSummary.summary.invalid} invalid.
+        </div>
+      )}
+
+      {truncated && (
+        <div className="alert alert-warning" role="status">
+          {truncatedMsg ||
+            "Showing results from the first 5,000 scanned expenses. Narrow your date range to see older records."}
+        </div>
+      )}
+
       <div className="summary-banner">
         <div>
-          <div className="muted" style={{ margin: 0 }}>Total Spent</div>
+          <div className="muted" style={{ margin: 0 }}>Total (Loaded Rows)</div>
           <div className="summary-amount">
             {totalSummaries.length > 0 ? totalSummaries.join(" · ") : "INR 0.00"}
           </div>
         </div>
         <div className="muted" style={{ margin: 0 }}>
-          {expenses.length} {expenses.length === 1 ? "expense" : "expenses"}
+          Showing {expenses.length} of {totalMatches} matching{" "}
+          {totalMatches === 1 ? "expense" : "expenses"}
         </div>
       </div>
 
@@ -289,92 +1036,158 @@ export default function Expenses({
       ) : expenses.length === 0 ? (
         <p className="muted">No expenses matching the selected filters.</p>
       ) : (
-        <div className="table-wrap">
-          <table className="receipts-table">
-            <thead>
-              <tr>
-                <th>Invoice Date</th>
-                <th>Vendor</th>
-                <th>Category</th>
-                <th>Change Category</th>
-                <th>Total</th>
-                <th>Status</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {expenses.map((expense) => (
-                <tr key={expense.expenseId}>
-                  <td>{expense.invoiceDate || "—"}</td>
-                  <td>{expense.vendorName || "—"}</td>
-                  <td>
-                    <CategoryBadge
-                      category={expense.category}
-                      categorySource={expense.categorySource}
-                      categoryConfidence={expense.categoryConfidence}
-                      categoryRationale={expense.categoryRationale}
+        <>
+          <div className="table-wrap">
+            <table className="receipts-table">
+              <thead>
+                <tr>
+                  <th>
+                    <input
+                      type="checkbox"
+                      aria-label="Select up to 50 displayed expenses"
+                      checked={
+                        expenses.length > 0 &&
+                        selectedIds.length === Math.min(50, expenses.length)
+                      }
+                      onChange={toggleSelectAll}
                     />
-                  </td>
-                  <td>
-                    <select
-                      aria-label={`Category for ${expense.vendorName || expense.expenseId}`}
-                      className="select-input"
-                      value={expense.category || ""}
-                      disabled={savingId === expense.expenseId}
-                      onChange={(e) => handleInlineCategoryChange(expense, e.target.value)}
-                    >
-                      <option value="">-- Select --</option>
-                      {categories.map((cat) => (
-                        <option key={cat.categoryName} value={cat.categoryName}>
-                          {cat.categoryName}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                  <td>
-                    <strong>
-                      {expense.total !== null && expense.total !== undefined
-                        ? `${expense.currency ? `${expense.currency} ` : ""}${expense.total}`
-                        : "—"}
-                    </strong>
-                  </td>
-                  <td>
-                    <span
-                      className={`badge badge-${(
-                        expense.status || "pending_validation"
-                      ).toLowerCase()}`}
-                    >
-                      {expense.status}
-                    </span>
-                  </td>
-                  <td>
-                    <div className="button-row">
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() =>
-                          onOpenReview(
-                            expense.expenseId,
-                            expenses.map((e) => e.expenseId)
-                          )
-                        }
-                      >
-                        Review
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => onSelectReceipt(expense.receiptId)}
-                      >
-                        Receipt
-                      </button>
-                    </div>
-                  </td>
+                  </th>
+                  <th>Date</th>
+                  <th>Vendor &amp; Organise</th>
+                  <th>Category</th>
+                  <th>Change Category</th>
+                  <th>Total</th>
+                  <th>Status</th>
+                  <th></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {expenses.map((expense) => (
+                  <tr key={expense.expenseId}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${expense.vendorName || expense.expenseId}`}
+                        checked={selectedIds.includes(expense.expenseId)}
+                        onChange={() => toggleRowSelect(expense.expenseId)}
+                      />
+                    </td>
+                    <td>{expense.invoiceDate || "—"}</td>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{expense.vendorName || "—"}</div>
+                      <div className="filter-chip-row" style={{ marginTop: "0.25rem" }}>
+                        <TypeBadge type={expense.expenseType} />
+                        {expense.reimbursable && (
+                          <span className="source-tag">Reimbursable</span>
+                        )}
+                        {expense.clientProject && (
+                          <span className="source-tag">{expense.clientProject}</span>
+                        )}
+                        {expense.notes && (
+                          <span
+                            className="source-tag"
+                            title={expense.notes}
+                            aria-label={`Notes: ${expense.notes}`}
+                          >
+                            Notes
+                          </span>
+                        )}
+                        {(expense.tags || []).map((t) => (
+                          <span key={t} className="tag-chip">
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td>
+                      <CategoryBadge
+                        category={expense.category}
+                        categorySource={expense.categorySource}
+                        categoryConfidence={expense.categoryConfidence}
+                        categoryRationale={expense.categoryRationale}
+                      />
+                    </td>
+                    <td>
+                      <select
+                        aria-label={`Category for ${expense.vendorName || expense.expenseId}`}
+                        className="select-input"
+                        value={expense.category || ""}
+                        disabled={savingId === expense.expenseId}
+                        onChange={(e) => handleInlineCategoryChange(expense, e.target.value)}
+                      >
+                        <option value="">-- Select --</option>
+                        {categories.map((cat) => (
+                          <option key={cat.categoryName} value={cat.categoryName}>
+                            {cat.categoryName}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td>
+                      <strong>
+                        {expense.total !== null && expense.total !== undefined
+                          ? `${expense.currency ? `${expense.currency} ` : ""}${expense.total}`
+                          : "—"}
+                      </strong>
+                    </td>
+                    <td>
+                      <span
+                        className={`badge badge-${(
+                          expense.status || "pending_validation"
+                        ).toLowerCase()}`}
+                      >
+                        {expense.status}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="button-row" style={{ flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => openOrganisePanel(expense)}
+                        >
+                          Organise
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() =>
+                            onOpenReview(
+                              expense.expenseId,
+                              expenses.map((e) => e.expenseId)
+                            )
+                          }
+                        >
+                          Review
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => onSelectReceipt(expense.receiptId)}
+                        >
+                          Receipt
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {nextCursor && (
+            <div style={{ marginTop: "1rem", textAlign: "center" }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={loadingMore}
+                onClick={handleLoadMore}
+              >
+                {loadingMore ? "Loading more..." : "Load more"}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   );

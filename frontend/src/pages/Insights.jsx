@@ -22,6 +22,12 @@ function renderInsightFacts(data = {}) {
   if (data.median) facts.push(`Vendor median: ${data.currency || "INR"} ${data.median}`);
   if (data.mad) facts.push(`MAD: ${data.currency || "INR"} ${data.mad}`);
   if (data.amount && !data.averageAmount) facts.push(`Amount: ${data.currency || "INR"} ${data.amount}`);
+  if (data.limit && data.spent !== undefined) {
+    facts.push(`Budget: ${data.currency || "INR"} ${data.spent} / ${data.limit} (${data.percent}%)`);
+  }
+  if (data.unreviewedCount > 0) {
+    facts.push(`${data.unreviewedCount} unreviewed excluded`);
+  }
   return facts;
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getAnalyticsSummary } from "../api/client";
+import { getAnalyticsSummary, getBudgetStatus } from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
 
 function istTodayParts() {
@@ -67,13 +67,16 @@ export default function Dashboard({
   onFilterExpenses,
   onOpenReviewQueue,
   onOpenGstReport,
+  onOpenBudgets,
 }) {
   const initialRange = useMemo(() => getPresetDates("this_month"), []);
   const [preset, setPreset] = useState("this_month");
   const [fromDate, setFromDate] = useState(initialRange.from);
   const [toDate, setToDate] = useState(initialRange.to);
   const [includeUnreviewed, setIncludeUnreviewed] = useState(false);
+  const [groupBy, setGroupBy] = useState("category");
   const [summary, setSummary] = useState(null);
+  const [budgetStatus, setBudgetStatus] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -81,12 +84,16 @@ export default function Dashboard({
     setLoading(true);
     setError("");
     try {
-      const data = await getAnalyticsSummary({
-        from: fromDate,
-        to: toDate,
-        includeUnreviewed,
-      });
+      const [data, bStatus] = await Promise.all([
+        getAnalyticsSummary({
+          from: fromDate,
+          to: toDate,
+          includeUnreviewed,
+        }),
+        getBudgetStatus().catch(() => null),
+      ]);
       setSummary(data);
+      if (bStatus) setBudgetStatus(bStatus);
     } catch (err) {
       setError(err.message || "Failed to load analytics summary.");
     } finally {
@@ -118,6 +125,38 @@ export default function Dashboard({
     }
     return Array.from(map.entries());
   }, [summary?.byCategory]);
+
+  const tagByCurrency = useMemo(() => {
+    const map = new Map();
+    for (const row of summary?.byTag || []) {
+      if (!map.has(row.currency)) map.set(row.currency, []);
+      map.get(row.currency).push(row);
+    }
+    return Array.from(map.entries());
+  }, [summary?.byTag]);
+
+  const typeByCurrency = useMemo(() => {
+    const map = new Map();
+    for (const row of summary?.byType || []) {
+      if (!map.has(row.currency)) map.set(row.currency, []);
+      map.get(row.currency).push(row);
+    }
+    return Array.from(map.entries());
+  }, [summary?.byType]);
+
+  const reimbursableByCur = useMemo(() => {
+    const map = new Map();
+    for (const row of summary?.reimbursableTotal || []) {
+      map.set(row.currency, row);
+    }
+    return map;
+  }, [summary?.reimbursableTotal]);
+
+  const topBudgets = useMemo(() => {
+    const list = [...(budgetStatus?.budgets || [])];
+    list.sort((a, b) => Number(b.percent || 0) - Number(a.percent || 0));
+    return list.slice(0, 3);
+  }, [budgetStatus?.budgets]);
 
   const monthlyByCurrency = useMemo(() => {
     const map = new Map();
@@ -291,9 +330,89 @@ export default function Dashboard({
                     </button>
                   </div>
                 </div>
+
+                {reimbursableByCur.get(curStats.currency) && (
+                  <div className="kpi-card">
+                    <div className="kpi-label">Reimbursable ({curStats.currency})</div>
+                    <div className="kpi-value">
+                      {curStats.currency} {reimbursableByCur.get(curStats.currency).totalSpend}
+                    </div>
+                    <div className="kpi-sub">
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => onFilterExpenses({ reimbursable: "true" })}
+                      >
+                        {reimbursableByCur.get(curStats.currency).count} item(s) &rarr;
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           ))}
+
+          {topBudgets.length > 0 && (
+            <div className="card" style={{ background: "#f9fafb", marginBottom: "1.25rem" }}>
+              <div className="section-header" style={{ marginBottom: "0.65rem" }}>
+                <h3 style={{ margin: 0, fontSize: "1rem" }}>
+                  Top Budgets ({budgetStatus.month})
+                </h3>
+                {typeof onOpenBudgets === "function" && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={onOpenBudgets}
+                  >
+                    Manage Budgets &rarr;
+                  </button>
+                )}
+              </div>
+              <div className="insights-list">
+                {topBudgets.map((b) => {
+                  const pctCapped = Math.min(100, Math.max(0, Number(b.percent || 0)));
+                  const fillClass =
+                    b.status === "EXCEEDED"
+                      ? "budget-fill-exceeded"
+                      : b.status === "NEAR"
+                        ? "budget-fill-near"
+                        : "budget-fill-ok";
+                  return (
+                    <div key={b.budgetKey}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          fontSize: "0.85rem",
+                          marginBottom: "0.25rem",
+                        }}
+                      >
+                        <span>
+                          <strong>{b.label}</strong> ({b.status})
+                        </span>
+                        <span>
+                          {b.percent}% used, {b.currency} {b.spent} of {b.limit}
+                        </span>
+                      </div>
+                      <div
+                        className="budget-progress-track"
+                        role="progressbar"
+                        aria-label={`${b.label} budget`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.min(100, Math.round(Number(b.percent || 0)))}
+                      >
+                        <div
+                          className={`budget-progress-fill ${fillClass}`}
+                          style={{ width: `${pctCapped}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {summary.expenseCount === 0 ? (
             <div className="alert alert-info">
@@ -301,27 +420,100 @@ export default function Dashboard({
               {summary.period.to}.
             </div>
           ) : (
-            <div className="charts-grid">
-              {(categoryByCurrency.length > 0 ? categoryByCurrency : [[primaryCurrency, []]]).map(
-                ([cur, rows]) => (
-                  <AccessibleChart
-                    key={`cat-${cur}`}
-                    title={`Spend by Category (${cur}) — click bar to view expenses`}
-                    type="bar"
-                    data={rows}
-                    labelKey="category"
-                    valueKey="totalSpend"
-                    currency={cur}
-                    valueLabel="Spend"
-                    onItemClick={(catLabel) =>
-                      onFilterExpenses({
-                        category:
-                          catLabel === "Uncategorised" ? "__UNCATEGORISED__" : catLabel,
-                      })
-                    }
-                  />
-                )
+            <>
+              <div
+                className="section-header"
+                style={{ marginBottom: "0.75rem", alignItems: "center" }}
+              >
+                <div className="button-row" role="group" aria-label="Group primary chart by">
+                  {[
+                    { id: "category", label: "By Category" },
+                    { id: "tag", label: "By Tag" },
+                    { id: "type", label: "By Type" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`btn btn-sm ${
+                        groupBy === opt.id ? "btn-primary" : "btn-secondary"
+                      }`}
+                      aria-pressed={groupBy === opt.id}
+                      onClick={() => setGroupBy(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {groupBy === "tag" && summary.tagOverlapNote && (
+                <div className="alert alert-info" role="note" style={{ marginBottom: "0.85rem" }}>
+                  {summary.byTagOverlapMessage ||
+                    "Expenses with multiple tags are counted in each tag total, so tag totals can exceed overall spend."}
+                </div>
               )}
+
+              <div className="charts-grid">
+                {groupBy === "category" &&
+                  (categoryByCurrency.length > 0
+                    ? categoryByCurrency
+                    : [[primaryCurrency, []]]
+                  ).map(([cur, rows]) => (
+                    <AccessibleChart
+                      key={`cat-${cur}`}
+                      title={`Spend by Category (${cur}) — click bar to view expenses`}
+                      type="bar"
+                      data={rows}
+                      labelKey="category"
+                      valueKey="totalSpend"
+                      currency={cur}
+                      valueLabel="Spend"
+                      onItemClick={(catLabel) =>
+                        onFilterExpenses({
+                          category:
+                            catLabel === "Uncategorised" ? "__UNCATEGORISED__" : catLabel,
+                        })
+                      }
+                    />
+                  ))}
+
+                {groupBy === "tag" &&
+                  (tagByCurrency.length > 0 ? tagByCurrency : [[primaryCurrency, []]]).map(
+                    ([cur, rows]) => (
+                      <AccessibleChart
+                        key={`tag-${cur}`}
+                        title={`Top 10 Tags (${cur}) — click bar to filter`}
+                        type="bar"
+                        data={rows}
+                        labelKey="tag"
+                        valueKey="totalSpend"
+                        currency={cur}
+                        valueLabel="Spend"
+                        onItemClick={(tagLabel) =>
+                          onFilterExpenses({ tags: [tagLabel] })
+                        }
+                      />
+                    )
+                  )}
+
+                {groupBy === "type" &&
+                  (typeByCurrency.length > 0 ? typeByCurrency : [[primaryCurrency, []]]).map(
+                    ([cur, rows]) => (
+                      <AccessibleChart
+                        key={`type-${cur}`}
+                        title={`Spend by Type (${cur}) — click bar to filter`}
+                        type="bar"
+                        data={rows}
+                        labelKey="type"
+                        valueKey="totalSpend"
+                        currency={cur}
+                        valueLabel="Spend"
+                        onItemClick={(tpLabel) =>
+                          onFilterExpenses({ type: tpLabel })
+                        }
+                      />
+                    )
+                  )}
 
               {(monthlyByCurrency.length > 0 ? monthlyByCurrency : [[primaryCurrency, []]]).map(
                 ([cur, rows]) => (
@@ -356,6 +548,7 @@ export default function Dashboard({
                 )
               )}
             </div>
+          </>
           )}
         </>
       )}

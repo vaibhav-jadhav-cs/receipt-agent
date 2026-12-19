@@ -50,24 +50,62 @@ export async function getReceiptDetail(receiptId) {
 }
 
 export async function listExpenses({
+  q,
+  tags,
+  type,
+  reimbursable,
   status,
   category,
   categorySource,
   vendor,
+  from,
+  to,
+  minAmount,
+  maxAmount,
   missingTaxBreakup = false,
   limit,
+  cursor,
   nextToken,
 } = {}) {
   const params = new URLSearchParams();
+  if (q && q.trim()) params.set("q", q.trim());
+  if (Array.isArray(tags)) {
+    for (const t of tags) {
+      if (t && String(t).trim()) params.append("tag", String(t).trim());
+    }
+  }
+  if (type && type !== "ALL") params.set("type", type);
+  if (reimbursable === true || reimbursable === "true") params.set("reimbursable", "true");
+  if (reimbursable === false || reimbursable === "false") params.set("reimbursable", "false");
   if (status && status !== "ALL") params.set("status", status);
   if (category && category !== "ALL") params.set("category", category);
   if (categorySource && categorySource !== "ALL") params.set("categorySource", categorySource);
   if (vendor && vendor.trim()) params.set("vendor", vendor.trim());
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  if (minAmount !== undefined && minAmount !== null && String(minAmount).trim() !== "") {
+    params.set("minAmount", String(minAmount).trim());
+  }
+  if (maxAmount !== undefined && maxAmount !== null && String(maxAmount).trim() !== "") {
+    params.set("maxAmount", String(maxAmount).trim());
+  }
   if (missingTaxBreakup) params.set("missingTaxBreakup", "true");
   if (limit) params.set("limit", String(limit));
-  if (nextToken) params.set("nextToken", nextToken);
+  const pageCursor = cursor || nextToken;
+  if (pageCursor) params.set("cursor", pageCursor);
   const qs = params.toString();
   return apiFetch(`/expenses${qs ? `?${qs}` : ""}`, { method: "GET" });
+}
+
+export async function bulkOrganiseExpenses(payload) {
+  return apiFetch("/expenses/bulk", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listTags() {
+  return apiFetch("/tags", { method: "GET" });
 }
 
 export async function getExpenseDetail(expenseId) {
@@ -187,6 +225,28 @@ export async function createExport({ format = "xlsx", from, to, status = "CONFIR
   if (to) params.set("to", to);
   if (status) params.set("status", status);
   return apiFetch(`/exports?${params.toString()}`, { method: "GET" });
+}
+
+export async function getBudgets() {
+  return apiFetch("/budgets", { method: "GET" });
+}
+
+export async function upsertBudget(budgetKey, { monthlyLimit, currency = "INR", alertAtPercent = 80 }) {
+  return apiFetch(`/budgets/${encodeURIComponent(budgetKey)}`, {
+    method: "PUT",
+    body: JSON.stringify({ monthlyLimit, currency, alertAtPercent }),
+  });
+}
+
+export async function deleteBudget(budgetKey) {
+  return apiFetch(`/budgets/${encodeURIComponent(budgetKey)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function getBudgetStatus({ month } = {}) {
+  const qs = month ? `?month=${encodeURIComponent(month)}` : "";
+  return apiFetch(`/budgets/status${qs}`, { method: "GET" });
 }
 
 export function uploadFileToS3(uploadUrl, file, onProgress) {

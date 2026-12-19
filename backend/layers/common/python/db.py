@@ -13,7 +13,14 @@ import boto3
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
-from config import DEFAULT_CATEGORIES, MAX_EDIT_HISTORY_ENTRIES, ReceiptStatus
+from config import (
+    DEFAULT_BUDGET_ALERT_PERCENT,
+    DEFAULT_CATEGORIES,
+    MAX_BUDGETS_PER_USER,
+    MAX_EDIT_HISTORY_ENTRIES,
+    MAX_SEARCH_SCAN_ITEMS,
+    ReceiptStatus,
+)
 from utils import get_logger
 from validation import is_missing_gst_breakup
 
@@ -32,6 +39,7 @@ _MONEY_FIELD_KEYS = frozenset(
         "unitPrice",
         "price",
         "quantity",
+        "monthlyLimit",
     }
 )
 
@@ -921,6 +929,185 @@ def batch_get_expenses(
             raise RuntimeError("Failed to read all UnprocessedKeys during batch_get_expenses.")
 
     return [results_by_id[eid] for eid in unique_ids if eid in results_by_id]
+
+
+def query_user_expenses_capped(
+    table_name: str,
+    user_id: str,
+    *,
+    max_scan: int = MAX_SEARCH_SCAN_ITEMS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Paginated query of caller's raw Expenses rows from the base table,
+    reading at most `max_scan` items and reporting `truncated=True` if more exist.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    truncated = False
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+    while True:
+        remaining_plus_one = (max_scan - len(items)) + 1
+        if remaining_plus_one <= 1:
+            truncated = True
+            break
+        query_kwargs["Limit"] = remaining_plus_one
+        response = table.query(**query_kwargs)
+        page_items = response.get("Items", [])
+        items.extend(page_items)
+        if len(items) > max_scan:
+            items = items[:max_scan]
+            truncated = True
+            break
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    return items, truncated
+
+
+def query_expenses_by_date_capped(
+    table_name: str,
+    user_id: str,
+    from_date: str | None,
+    to_date: str | None,
+    *,
+    max_scan: int = MAX_SEARCH_SCAN_ITEMS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Query ByDate GSI up to `max_scan` matching IDs (plus primary-table fallback
+    when backfilling) and batch-fetch full Expense records from the base table.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    key_cond = Key("userId").eq(user_id)
+    if from_date and to_date:
+        key_cond = key_cond & Key("invoiceDate").between(from_date, to_date)
+    elif from_date:
+        key_cond = key_cond & Key("invoiceDate").gte(from_date)
+    elif to_date:
+        key_cond = key_cond & Key("invoiceDate").lte(to_date)
+
+    matched_rows: list[dict[str, Any]] = []
+    truncated = False
+    query_kwargs: dict[str, Any] = {
+        "IndexName": "ByDate",
+        "KeyConditionExpression": key_cond,
+    }
+    try:
+        while True:
+            rem = (max_scan - len(matched_rows)) + 1
+            if rem <= 1:
+                truncated = True
+                break
+            query_kwargs["Limit"] = rem
+            response = table.query(**query_kwargs)
+            matched_rows.extend(response.get("Items", []))
+            if len(matched_rows) > max_scan:
+                matched_rows = matched_rows[:max_scan]
+                truncated = True
+                break
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+    except ClientError as exc:
+        err = exc.response.get("Error", {})
+        if err.get("Code") == "ValidationException" and "backfilling" in str(err.get("Message", "")).lower():
+            all_items, base_trunc = query_user_expenses_capped(table_name, user_id, max_scan=max_scan)
+            filtered_full: list[dict[str, Any]] = []
+            for row in all_items:
+                inv_date = row.get("invoiceDate")
+                if not isinstance(inv_date, str) or not inv_date:
+                    continue
+                if from_date and inv_date < from_date:
+                    continue
+                if to_date and inv_date > to_date:
+                    continue
+                filtered_full.append(row)
+            return filtered_full, base_trunc
+        raise
+
+    ids = [str(r["expenseId"]) for r in matched_rows if r.get("expenseId")]
+    full_items = batch_get_expenses(table_name, user_id, ids, raw=True)
+    return full_items, truncated
+
+
+# ---------------------------------------------------------------------------
+# Feature 2: Budgets CRUD (BudgetsTable keyed by userId, budgetKey)
+# ---------------------------------------------------------------------------
+def query_user_budgets(table_name: str, user_id: str) -> list[dict[str, Any]]:
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+    }
+    while True:
+        response = table.query(**query_kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    serialized = [serialize_dynamodb_item(item) for item in items]
+    serialized.sort(
+        key=lambda b: (
+            0 if b.get("budgetKey") == "__TOTAL__" else 1,
+            str(b.get("budgetKey") or "").lower(),
+        )
+    )
+    return serialized
+
+
+def upsert_user_budget(
+    table_name: str,
+    user_id: str,
+    budget_key: str,
+    *,
+    monthly_limit: Decimal,
+    currency: str,
+    alert_at_percent: int = DEFAULT_BUDGET_ALERT_PERCENT,
+    now: str,
+    max_budgets: int = MAX_BUDGETS_PER_USER,
+) -> dict[str, Any]:
+    """Create or update a user budget, enforcing `max_budgets` on new keys."""
+    existing = query_user_budgets(table_name, user_id)
+    exists_already = any(b.get("budgetKey") == budget_key for b in existing)
+    if not exists_already and len(existing) >= max_budgets:
+        raise ValueError(f"Maximum of {max_budgets} budgets per user reached.")
+
+    table = get_dynamodb_resource().Table(table_name)
+    response = table.update_item(
+        Key={"userId": user_id, "budgetKey": budget_key},
+        UpdateExpression=(
+            "SET monthlyLimit = :limit, currency = :cur, alertAtPercent = :alert, "
+            "updatedAt = :now, createdAt = if_not_exists(createdAt, :now)"
+        ),
+        ExpressionAttributeValues={
+            ":limit": sanitize_for_dynamodb(monthly_limit),
+            ":cur": currency,
+            ":alert": int(alert_at_percent),
+            ":now": now,
+        },
+        ReturnValues="ALL_NEW",
+    )
+    return serialize_dynamodb_item(response["Attributes"])
+
+
+def delete_user_budget(table_name: str, user_id: str, budget_key: str) -> bool:
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.delete_item(
+            Key={"userId": user_id, "budgetKey": budget_key},
+            ConditionExpression="attribute_exists(userId) AND attribute_exists(budgetKey)",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def count_user_expense_backlog(table_name: str, user_id: str) -> dict[str, int]:

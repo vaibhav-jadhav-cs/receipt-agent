@@ -39,6 +39,18 @@ CHAT_BEDROCK_MAX_TOKENS: int = 1024
 DEFAULT_SPEND_SPIKE_MIN_AMOUNT: Decimal = Decimal("2000")
 DEFAULT_NEW_VENDOR_LARGE_THRESHOLD: Decimal = Decimal("5000")
 
+# Feature 2: Organise, Search & Budgets configuration
+MAX_TAGS_PER_EXPENSE: int = 10
+MAX_TAG_LENGTH: int = 30
+MAX_NOTES_LENGTH: int = 500
+MAX_CLIENT_PROJECT_LENGTH: int = 60
+MAX_BULK_EXPENSE_IDS: int = 50
+MAX_SEARCH_SCAN_ITEMS: int = 5000
+MAX_BUDGETS_PER_USER: int = 30
+DEFAULT_BUDGET_ALERT_PERCENT: int = 80
+BUDGET_TOTAL_KEY: str = "__TOTAL__"
+TAGS_CACHE_TTL_SECONDS: float = 60.0
+
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
 SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")
 LLM_FALLBACK_FAILED_CODE: str = "LLM_FALLBACK_FAILED"
@@ -217,6 +229,13 @@ def get_insights_table_name() -> str:
     table_name = os.environ.get("INSIGHTS_TABLE", "").strip()
     if not table_name:
         raise RuntimeError("INSIGHTS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_budgets_table_name() -> str:
+    table_name = os.environ.get("BUDGETS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("BUDGETS_TABLE environment variable is not set.")
     return table_name
 
 

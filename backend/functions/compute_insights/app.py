@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote
@@ -17,6 +18,7 @@ from db import (
     dismiss_user_insight,
     increment_insights_refresh_counter,
     query_expenses_by_date_range,
+    query_user_budgets,
     query_user_insights,
     scan_distinct_expense_users,
     upsert_insight_preserving_dismissed,
@@ -39,8 +41,11 @@ _MAX_REFRESHES_PER_HOUR = 10
 def compute_and_store_insights_for_user(user_id: str) -> int:
     """Run all deterministic detectors for `user_id` and idempotently upsert insights."""
     expenses = query_expenses_by_date_range(get_expenses_table_name(), user_id, raw=True)
+    budgets_table = os.environ.get("BUDGETS_TABLE", "").strip()
+    budgets = query_user_budgets(budgets_table, user_id) if budgets_table else []
     detected = detect_insights(
         expenses,
+        budgets=budgets,
         spend_spike_min_amount=get_spend_spike_min_amount(),
         new_vendor_large_threshold=get_new_vendor_large_threshold(),
     )
@@ -56,7 +61,8 @@ def compute_and_store_insights_for_user(user_id: str) -> int:
             data=ins["data"],
             created_at=now,
         )
-    # Extension point (Step 6): send alert notifications (SNS / SES) for newly created HIGH/WARNING insights.
+    # Extension point (Step 6): send SNS/SES email alerts when BUDGET_NEAR or BUDGET_EXCEEDED
+    # (or HIGH-severity insights) are newly triggered. Do not implement email sending yet.
     return len(detected)
 
 

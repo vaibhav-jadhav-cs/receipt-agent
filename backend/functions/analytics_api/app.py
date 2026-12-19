@@ -15,7 +15,7 @@ from analytics import (
     resolve_relative_period,
 )
 from config import get_expenses_table_name
-from db import count_user_expense_backlog, query_expenses_by_date_range
+from db import batch_get_expenses, count_user_expense_backlog, query_expenses_by_date_range
 from utils import (
     error_response,
     extract_request_id,
@@ -60,8 +60,14 @@ def _handle_summary(user_id: str, params: dict[str, Any], request_id: str | None
         return error_response(400, "INVALID_PARAMETERS", str(exc))
 
     expenses_table = get_expenses_table_name()
-    items = query_expenses_by_date_range(expenses_table, user_id, from_date, to_date, raw=True)
-    prev_items = query_expenses_by_date_range(expenses_table, user_id, prev_from, prev_to, raw=True)
+    index_items = query_expenses_by_date_range(expenses_table, user_id, from_date, to_date, raw=True)
+    index_prev = query_expenses_by_date_range(expenses_table, user_id, prev_from, prev_to, raw=True)
+
+    # Batch-fetch full items from base table because ByDate GSI does not project tags/expenseType/reimbursable.
+    item_ids = [str(it["expenseId"]) for it in index_items if it.get("expenseId")]
+    prev_ids = [str(it["expenseId"]) for it in index_prev if it.get("expenseId")]
+    items = batch_get_expenses(expenses_table, user_id, item_ids, raw=True) if item_ids else []
+    prev_items = batch_get_expenses(expenses_table, user_id, prev_ids, raw=True) if prev_ids else []
     backlog = count_user_expense_backlog(expenses_table, user_id)
 
     summary = compute_analytics_summary(

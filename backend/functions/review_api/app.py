@@ -9,7 +9,9 @@ import boto3
 from botocore.config import Config
 
 from config import (
+    MAX_BULK_EXPENSE_IDS,
     MAX_EDIT_HISTORY_ENTRIES,
+    MAX_TAGS_PER_EXPENSE,
     PRESIGN_EXPIRY_SECONDS,
     CategorySource,
     ExpenseStatus,
@@ -35,6 +37,14 @@ from db import (
     upsert_correction_rule,
 )
 from models import ValidationError
+from organise import (
+    normalize_tag,
+    validate_client_project,
+    validate_expense_type,
+    validate_notes,
+    validate_reimbursable,
+    validate_tags,
+)
 from parsing import decimals_to_str, parse_amount, parse_date
 from utils import (
     error_response,
@@ -64,7 +74,13 @@ _EDITABLE_SCALAR_FIELDS = (
     "igst",
     "cess",
     "gstin",
+    "tags",
+    "notes",
+    "expenseType",
+    "clientProject",
+    "reimbursable",
 )
+_ORGANISE_FIELDS = frozenset({"tags", "notes", "expenseType", "clientProject", "reimbursable"})
 _TAX_BREAKUP_FIELDS = frozenset({"taxableValue", "cgst", "sgst", "igst", "cess"})
 _MONEY_FIELDS = frozenset({"subtotal", "tax", "total"}) | _TAX_BREAKUP_FIELDS
 _CATEGORY_ISSUE_CODES = frozenset(
@@ -212,6 +228,16 @@ def _handle_patch_expense(
                 new_val = _parse_optional_tax_money(raw_val, field)
             elif field in _MONEY_FIELDS:
                 new_val = _parse_optional_money(raw_val, field)
+            elif field == "tags":
+                new_val = validate_tags(raw_val)
+            elif field == "notes":
+                new_val = validate_notes(raw_val)
+            elif field == "expenseType":
+                new_val = validate_expense_type(raw_val)
+            elif field == "clientProject":
+                new_val = validate_client_project(raw_val)
+            elif field == "reimbursable":
+                new_val = validate_reimbursable(raw_val)
             elif field == "invoiceDate":
                 cleaned_date = _clean_optional_str(raw_val, "invoiceDate", 40)
                 if cleaned_date is None:
@@ -264,11 +290,16 @@ def _handle_patch_expense(
     edit_history = list(current_raw.get("editHistory") or [])
 
     for field, new_val in edited_fields.items():
-        old_val = current_serialized.get(field)
+        if field == "tags":
+            old_val = list(current_serialized.get("tags") or [])
+        elif field == "reimbursable":
+            old_val = bool(current_serialized.get("reimbursable", False))
+        else:
+            old_val = current_serialized.get(field)
         new_cmp = _format_history_val(new_val)
         if old_val != new_cmp:
             changed_fields.add(field)
-            if field != "category":
+            if field != "category" and field not in _ORGANISE_FIELDS:
                 field_source[field] = "human"
             if field in (
                 "vendorName",
@@ -284,14 +315,25 @@ def _handle_patch_expense(
                 "cess",
             ):
                 field_confidence[field] = Decimal("100")
-            edit_history.append(
-                {
-                    "field": field,
-                    "old": old_val,
-                    "new": new_cmp,
-                    "timestamp": now,
-                }
-            )
+            if field == "notes":
+                # Never duplicate raw notes text inside editHistory.
+                edit_history.append(
+                    {
+                        "field": "notes",
+                        "old": "notes changed",
+                        "new": "notes changed",
+                        "timestamp": now,
+                    }
+                )
+            else:
+                edit_history.append(
+                    {
+                        "field": field,
+                        "old": old_val,
+                        "new": new_cmp,
+                        "timestamp": now,
+                    }
+                )
 
     edit_history = edit_history[-MAX_EDIT_HISTORY_ENTRIES:]
 
@@ -327,11 +369,24 @@ def _handle_patch_expense(
         prior_issues=prior_issues,
     )
 
-    new_status = (
-        ExpenseStatus.NEEDS_REVIEW.value
-        if validation["needsReview"]
-        else ExpenseStatus.VALIDATED.value
-    )
+    only_organise_changed = bool(changed_fields) and changed_fields.issubset(_ORGANISE_FIELDS)
+    was_confirmed = current_raw.get("status") == ExpenseStatus.CONFIRMED.value
+    if only_organise_changed and was_confirmed:
+        # Preserve CONFIRMED status and existing validation issues when only organise fields changed.
+        final_issues = list(current_raw.get("issues") or [])
+        final_needs_review = bool(current_raw.get("needsReview", False))
+        new_status = ExpenseStatus.CONFIRMED.value
+        final_dup_hash = validation["dupHash"]
+    else:
+        final_issues = validation["issues"]
+        final_needs_review = validation["needsReview"]
+        new_status = (
+            ExpenseStatus.NEEDS_REVIEW.value
+            if final_needs_review
+            else ExpenseStatus.VALIDATED.value
+        )
+        final_dup_hash = validation["dupHash"]
+
     overall_conf = min(
         float(field_confidence.get("vendorName", 0)) if merged_state.get("vendorName") else 0.0,
         float(field_confidence.get("invoiceDate", 0)) if merged_state.get("invoiceDate") else 0.0,
@@ -345,8 +400,8 @@ def _handle_patch_expense(
         "fieldSource": field_source,
         "fieldConfidence": field_confidence,
         "overallConfidence": Decimal(str(round(overall_conf, 2))),
-        "issues": validation["issues"],
-        "needsReview": validation["needsReview"],
+        "issues": final_issues,
+        "needsReview": final_needs_review,
         "status": new_status,
         "editHistory": edit_history,
         "updatedAt": now,
@@ -355,8 +410,8 @@ def _handle_patch_expense(
         updates["taxableValueDerived"] = False
     if vendor_key:
         updates["vendorKey"] = vendor_key
-    if validation["dupHash"]:
-        updates["dupHash"] = validation["dupHash"]
+    if final_dup_hash:
+        updates["dupHash"] = final_dup_hash
 
     if "category" in edited_fields and (category_changed or current_raw.get("categorySource") != CategorySource.USER.value):
         updates["categorySource"] = CategorySource.USER.value
@@ -398,7 +453,7 @@ def _handle_patch_expense(
             "status": new_status,
             "category": updated_expense.get("category"),
             "categorySource": updated_expense.get("categorySource"),
-            "issueCodes": [i["code"] for i in validation["issues"]],
+            "issueCodes": [i["code"] for i in final_issues],
         },
     )
     return json_response(200, {"expense": updated_expense})
@@ -550,6 +605,188 @@ def _handle_recategorize(
     )
 
 
+def _handle_bulk_organise(
+    user_id: str,
+    event: dict[str, Any],
+    request_id: str | None,
+) -> dict[str, Any]:
+    """
+    POST /expenses/bulk
+    Idempotently apply addTags, removeTags, expenseType, and/or reimbursable across
+    up to 50 expense IDs using per-item optimistic locking with one retry.
+    """
+    try:
+        payload = parse_json_body(event)
+    except ValueError as exc:
+        return error_response(400, "INVALID_JSON", str(exc))
+
+    raw_ids = payload.get("ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return error_response(400, "INVALID_IDS", "ids must be a non-empty list.")
+    if len(raw_ids) > MAX_BULK_EXPENSE_IDS:
+        return error_response(
+            400,
+            "INVALID_IDS",
+            f"At most {MAX_BULK_EXPENSE_IDS} expense ids can be updated per bulk request.",
+        )
+
+    ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw_id in raw_ids:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return error_response(400, "INVALID_IDS", "Each id must be a non-empty string.")
+        eid = raw_id.strip()
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            ids.append(eid)
+
+    has_op = any(
+        k in payload for k in ("addTags", "removeTags", "expenseType", "reimbursable")
+    )
+    if not has_op:
+        return error_response(
+            400,
+            "INVALID_BULK_REQUEST",
+            "Provide at least one of addTags, removeTags, expenseType, or reimbursable.",
+        )
+
+    try:
+        add_tags: list[str] = []
+        if "addTags" in payload and payload["addTags"] is not None:
+            if not isinstance(payload["addTags"], list):
+                raise ValidationError("INVALID_TAGS", "addTags must be a list.")
+            seen_add: set[str] = set()
+            for t in payload["addTags"]:
+                nt = normalize_tag(t)
+                if nt not in seen_add:
+                    seen_add.add(nt)
+                    add_tags.append(nt)
+                if len(add_tags) > MAX_TAGS_PER_EXPENSE:
+                    raise ValidationError(
+                        "INVALID_TAGS",
+                        f"At most {MAX_TAGS_PER_EXPENSE} tags can be added at once.",
+                    )
+
+        remove_tags_set: set[str] = set()
+        if "removeTags" in payload and payload["removeTags"] is not None:
+            if not isinstance(payload["removeTags"], list):
+                raise ValidationError("INVALID_TAGS", "removeTags must be a list.")
+            for t in payload["removeTags"]:
+                remove_tags_set.add(normalize_tag(t))
+
+        set_type_flag = "expenseType" in payload
+        new_expense_type = (
+            validate_expense_type(payload["expenseType"]) if set_type_flag else None
+        )
+
+        set_reimb_flag = "reimbursable" in payload
+        new_reimbursable = (
+            validate_reimbursable(payload["reimbursable"]) if set_reimb_flag else False
+        )
+    except ValidationError as exc:
+        return error_response(400, exc.code, exc.message)
+
+    expenses_table = get_expenses_table_name()
+    now = utc_now_iso()
+    results: list[dict[str, Any]] = []
+    summary = {"ok": 0, "not_found": 0, "conflict": 0, "invalid": 0}
+
+    for eid in ids:
+        outcome: dict[str, Any] | None = None
+        for attempt in range(2):
+            current = get_expense_by_id(expenses_table, user_id, eid, raw=True)
+            if not current:
+                outcome = {"id": eid, "status": "not_found"}
+                break
+
+            cur_tags = list(current.get("tags") or [])
+            next_tags = [t for t in cur_tags if t not in remove_tags_set]
+            for tag in add_tags:
+                if tag not in next_tags:
+                    next_tags.append(tag)
+
+            if len(next_tags) > MAX_TAGS_PER_EXPENSE:
+                outcome = {
+                    "id": eid,
+                    "status": "invalid",
+                    "message": f"Exceeds maximum of {MAX_TAGS_PER_EXPENSE} tags per expense.",
+                }
+                break
+
+            updates: dict[str, Any] = {}
+            history = list(current.get("editHistory") or [])
+
+            if (add_tags or remove_tags_set) and next_tags != cur_tags:
+                updates["tags"] = next_tags
+                history.append(
+                    {"field": "tags", "old": cur_tags, "new": next_tags, "timestamp": now}
+                )
+
+            if set_type_flag and current.get("expenseType") != new_expense_type:
+                updates["expenseType"] = new_expense_type
+                history.append(
+                    {
+                        "field": "expenseType",
+                        "old": current.get("expenseType"),
+                        "new": new_expense_type,
+                        "timestamp": now,
+                    }
+                )
+
+            cur_reimb = bool(current.get("reimbursable", False))
+            if set_reimb_flag and cur_reimb != new_reimbursable:
+                updates["reimbursable"] = new_reimbursable
+                history.append(
+                    {
+                        "field": "reimbursable",
+                        "old": cur_reimb,
+                        "new": new_reimbursable,
+                        "timestamp": now,
+                    }
+                )
+
+            if not updates:
+                outcome = {"id": eid, "status": "ok"}
+                break
+
+            updates["editHistory"] = history[-MAX_EDIT_HISTORY_ENTRIES:]
+            updates["updatedAt"] = now
+
+            try:
+                update_expense_optimistic(
+                    expenses_table,
+                    user_id,
+                    eid,
+                    expected_version=int(current.get("version") or 1),
+                    updates=updates,
+                )
+                outcome = {"id": eid, "status": "ok"}
+                break
+            except ConflictError:
+                if attempt == 0:
+                    continue
+                outcome = {
+                    "id": eid,
+                    "status": "conflict",
+                    "message": "Expense was modified concurrently; please retry.",
+                }
+
+        assert outcome is not None
+        results.append(outcome)
+        summary[outcome["status"]] += 1
+
+    logger.info(
+        "Completed bulk expense organise update",
+        extra={
+            "requestId": request_id,
+            "userId": user_id,
+            "idCount": len(ids),
+            "summary": summary,
+        },
+    )
+    return json_response(200, {"results": results, "summary": summary})
+
+
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     """Route expense review, edit, confirm, and bulk recategorize endpoints."""
     request_id = extract_request_id(event)
@@ -566,6 +803,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     if method == "POST" and raw_path.endswith("/expenses/recategorize"):
         return _handle_recategorize(user_id, event, request_id)
+    if method == "POST" and raw_path.endswith("/expenses/bulk"):
+        return _handle_bulk_organise(user_id, event, request_id)
 
     expense_id = (event.get("pathParameters") or {}).get("expenseId", "").strip()
     if not expense_id:

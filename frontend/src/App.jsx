@@ -15,11 +15,27 @@ import GstReport from "./pages/GstReport";
 import Chat from "./pages/Chat";
 import Insights from "./pages/Insights";
 import Export from "./pages/Export";
+import Budgets from "./pages/Budgets";
+
+function hasExpensesUrlQuery() {
+  if (typeof window === "undefined") return false;
+  const params = new URLSearchParams(window.location.search);
+  return (
+    params.get("page") === "expenses" ||
+    params.has("q") ||
+    params.has("tag") ||
+    params.has("type") ||
+    params.has("reimbursable") ||
+    params.has("missingTaxBreakup")
+  );
+}
 
 export default function App() {
   const [user, setUser] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [activePage, setActivePage] = useState("dashboard");
+  const [activePage, setActivePage] = useState(() =>
+    hasExpensesUrlQuery() ? "expenses" : "dashboard"
+  );
   const [selectedReceiptId, setSelectedReceiptId] = useState("");
   const [selectedExpenseId, setSelectedExpenseId] = useState("");
   const [reviewQueueIds, setReviewQueueIds] = useState([]);
@@ -74,6 +90,12 @@ export default function App() {
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (typeof window !== "undefined" && activePage !== "expenses" && window.location.search) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }, [activePage]);
 
   async function handleSignOut() {
     await signOut();
@@ -141,6 +163,13 @@ export default function App() {
                 onClick={() => setActivePage("gst")}
               >
                 GST
+              </button>
+              <button
+                type="button"
+                className={`nav-btn ${activePage === "budgets" ? "nav-btn-active" : ""}`}
+                onClick={() => setActivePage("budgets")}
+              >
+                Budgets
               </button>
               <button
                 type="button"
@@ -244,7 +273,10 @@ export default function App() {
             onFilterExpenses={openFilteredExpenses}
             onOpenReviewQueue={() => setActivePage("reviewQueue")}
             onOpenGstReport={() => setActivePage("gst")}
+            onOpenBudgets={() => setActivePage("budgets")}
           />
+        ) : activePage === "budgets" ? (
+          <Budgets onOpenReviewQueue={() => setActivePage("reviewQueue")} />
         ) : activePage === "gst" ? (
           <GstReport
             onOpenReview={openExpenseReview}

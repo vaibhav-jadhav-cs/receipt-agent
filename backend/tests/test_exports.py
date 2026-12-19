@@ -111,6 +111,11 @@ def _sample_expenses() -> list[dict[str, Any]]:
             "total": Decimal("1180.00"),
             "status": "CONFIRMED",
             "taxBreakupSource": "TEXTRACT_FIELD",
+            "expenseType": "BUSINESS",
+            "tags": ["travel", "=HYPERLINK(\"http://evil\",\"tag\")"],
+            "clientProject": "Acme =1+1",
+            "reimbursable": True,
+            "notes": "=HYPERLINK(\"http://evil\",\"note\")",
             "issues": [],
             "lineItems": [
                 {
@@ -188,6 +193,29 @@ def test_csv_export_bom_injection_neutralized_and_negative_numbers_intact() -> N
     assert intra[9] == ""
     assert intra[10] == ""
     assert "taxableValueDerived" in intra[17]
+    # Organise columns present & injection-neutralized
+    assert intra[18] == "BUSINESS"
+    assert "travel" in intra[19]
+    assert intra[20] == "'Acme =1+1" or intra[20] == "Acme =1+1"
+    assert intra[21] == "true"
+    assert intra[22] == '\'=HYPERLINK("http://evil","note")'
+
+    # Also test tag starting with "=" injection safety in CSV directly
+    tag_eq_csv = build_csv_bytes(
+        [
+            {
+                "expenseId": "eqtag",
+                "invoiceDate": "2026-12-01",
+                "vendorName": "V",
+                "invoiceNumber": "I1",
+                "currency": "INR",
+                "total": Decimal("10.00"),
+                "tags": ["=SUM(A1:A2)"],
+            }
+        ]
+    ).decode("utf-8-sig")
+    eq_rows = list(csv.reader(io.StringIO(tag_eq_csv)))
+    assert eq_rows[1][19] == "'=SUM(A1:A2)"
 
     credit = by_inv["CR-202"]
     assert credit[1] == "'+CreditVendor"
@@ -238,7 +266,27 @@ def test_xlsx_export_structure_formulas_string_safety_and_currency_separation() 
         "Total",
         "Status",
         "Flags",
+        "Type",
+        "Tags",
+        "Client/Project",
+        "Reimbursable",
+        "Notes",
     ]
+    # Notes starting with '=' must stay data_type == "s" in its own column
+    notes_cells = [
+        ws_exp.cell(row=r, column=16)
+        for r in range(2, ws_exp.max_row + 1)
+        if ws_exp.cell(row=r, column=16).value == '=HYPERLINK("http://evil","note")'
+    ]
+    assert len(notes_cells) == 1
+    assert notes_cells[0].data_type == "s"
+
+    summary_texts = [
+        str(ws_summary.cell(row=r, column=1).value or "")
+        for r in range(1, ws_summary.max_row + 1)
+    ]
+    assert "By type" in summary_texts
+    assert any(t.startswith("By tag") for t in summary_texts)
 
     ws_gst = wb["GST register"]
     assert [c.value for c in ws_gst[1]] == [

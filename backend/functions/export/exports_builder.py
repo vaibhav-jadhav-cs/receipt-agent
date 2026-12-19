@@ -190,6 +190,15 @@ def build_export_preview(
     }
 
 
+def _expense_type_label(exp: dict[str, Any]) -> str:
+    raw = str(exp.get("expenseType") or "").strip().upper()
+    return raw if raw in ("BUSINESS", "PERSONAL") else "UNSET"
+
+
+def _tags_csv_string(exp: dict[str, Any]) -> str:
+    return ", ".join(str(t).strip() for t in (exp.get("tags") or []) if isinstance(t, str) and t.strip())
+
+
 def build_csv_bytes(items: list[dict[str, Any]]) -> bytes:
     """Render expenses into UTF-8 with BOM CSV with formula-safe text cells."""
     ordered = sorted(items, key=_expense_sort_key)
@@ -215,6 +224,11 @@ def build_csv_bytes(items: list[dict[str, Any]]) -> bytes:
             "Taxable Derived",
             "Tax Breakup Source",
             "Flags",
+            "Type",
+            "Tags",
+            "Client/Project",
+            "Reimbursable",
+            "Notes",
         ]
     )
 
@@ -241,6 +255,11 @@ def build_csv_bytes(items: list[dict[str, Any]]) -> bytes:
                 "true" if exp.get("taxableValueDerived") else "false",
                 sanitize_csv_text(exp.get("taxBreakupSource") or "NONE"),
                 sanitize_csv_text(flags),
+                sanitize_csv_text(_expense_type_label(exp)),
+                sanitize_csv_text(_tags_csv_string(exp)),
+                sanitize_csv_text(exp.get("clientProject") or ""),
+                "true" if bool(exp.get("reimbursable", False)) else "false",
+                sanitize_csv_text(exp.get("notes") or ""),
             ]
         )
 
@@ -358,6 +377,11 @@ def build_xlsx_bytes(
         "Total",
         "Status",
         "Flags",
+        "Type",
+        "Tags",
+        "Client/Project",
+        "Reimbursable",
+        "Notes",
     ]
     for c_idx, h in enumerate(expense_headers, start=1):
         _write_text_cell(ws_expenses, 1, c_idx, h, bold=True)
@@ -382,6 +406,11 @@ def build_xlsx_bytes(
             _write_money_cell(ws_expenses, row_idx, 9, exp.get("total"))
             _write_text_cell(ws_expenses, row_idx, 10, exp.get("status") or "")
             _write_text_cell(ws_expenses, row_idx, 11, flags)
+            _write_text_cell(ws_expenses, row_idx, 12, _expense_type_label(exp))
+            _write_text_cell(ws_expenses, row_idx, 13, _tags_csv_string(exp) or None)
+            _write_text_cell(ws_expenses, row_idx, 14, exp.get("clientProject"))
+            _write_text_cell(ws_expenses, row_idx, 15, "Yes" if bool(exp.get("reimbursable", False)) else "No")
+            _write_text_cell(ws_expenses, row_idx, 16, exp.get("notes"))
             row_idx += 1
         end_r = row_idx - 1
         exp_currency_ranges[cur] = (start_r, end_r)
@@ -398,7 +427,7 @@ def build_xlsx_bytes(
 
     ws_expenses.freeze_panes = "A2"
     if ordered:
-        ws_expenses.auto_filter.ref = f"A1:K{exp_last_data_row}"
+        ws_expenses.auto_filter.ref = f"A1:P{exp_last_data_row}"
 
     # ------------------------------------------------------------------
     # 3. GST register sheet (blank cells for unknown values, never zero)
@@ -653,6 +682,80 @@ def build_xlsx_bytes(
                 fc.value = formula
                 fc.number_format = INDIAN_CURRENCY_FORMAT
             sum_row += 1
+    else_row = (sum_row if currencies else 9)
+
+    # By type summary block (references Expenses col L)
+    type_hdr_row = else_row + 1
+    _write_text_cell(ws_summary, type_hdr_row, 1, "By type", bold=True)
+    for c_idx, h in enumerate(["Currency", "Type", "Expense Count", "Total"], start=1):
+        _write_text_cell(ws_summary, type_hdr_row + 1, c_idx, h, bold=True)
+    _style_header_row(ws_summary, type_hdr_row + 1, 4)
+
+    t_row = type_hdr_row + 2
+    if ordered:
+        for cur in currencies:
+            for tp in ("BUSINESS", "PERSONAL", "UNSET"):
+                _write_text_cell(ws_summary, t_row, 1, cur)
+                _write_text_cell(ws_summary, t_row, 2, tp)
+                c_cell = ws_summary.cell(row=t_row, column=3)
+                c_cell.value = (
+                    f"=COUNTIFS(Expenses!$F$2:$F${exp_last_data_row},A{t_row},"
+                    f"Expenses!$L$2:$L${exp_last_data_row},B{t_row})"
+                )
+                tot_cell = ws_summary.cell(row=t_row, column=4)
+                tot_cell.value = (
+                    f"=SUMIFS(Expenses!$I$2:$I${exp_last_data_row},Expenses!$F$2:$F${exp_last_data_row},A{t_row},"
+                    f"Expenses!$L$2:$L${exp_last_data_row},B{t_row})"
+                )
+                tot_cell.number_format = INDIAN_CURRENCY_FORMAT
+                t_row += 1
+    else:
+        _write_text_cell(ws_summary, t_row, 1, DEFAULT_CURRENCY)
+        _write_text_cell(ws_summary, t_row, 2, "UNSET")
+        ws_summary.cell(row=t_row, column=3).value = 0
+        _write_money_cell(ws_summary, t_row, 4, Decimal("0.00"))
+        t_row += 1
+
+    # By tag summary block (multi-tagged expenses count in each tag)
+    tag_hdr_row = t_row + 1
+    _write_text_cell(
+        ws_summary,
+        tag_hdr_row,
+        1,
+        "By tag (multi-tagged expenses count in each tag)",
+        bold=True,
+    )
+    for c_idx, h in enumerate(["Currency", "Tag", "Expense Count", "Total"], start=1):
+        _write_text_cell(ws_summary, tag_hdr_row + 1, c_idx, h, bold=True)
+    _style_header_row(ws_summary, tag_hdr_row + 1, 4)
+
+    tag_row = tag_hdr_row + 2
+    tag_totals: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    tag_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for exp in ordered:
+        cur = normalize_currency(exp.get("currency"))
+        amt = to_decimal(exp.get("total")) or Decimal("0")
+        seen_t: set[str] = set()
+        for raw_t in exp.get("tags") or []:
+            if isinstance(raw_t, str) and raw_t.strip():
+                t = raw_t.strip()
+                if t not in seen_t:
+                    seen_t.add(t)
+                    tag_totals[(cur, t)] += amt
+                    tag_counts[(cur, t)] += 1
+
+    if tag_totals:
+        for (cur, tag), tot_dec in sorted(
+            tag_totals.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), -kv[1], kv[0][1]),
+        ):
+            _write_text_cell(ws_summary, tag_row, 1, cur)
+            _write_text_cell(ws_summary, tag_row, 2, tag)
+            ws_summary.cell(row=tag_row, column=3).value = tag_counts[(cur, tag)]
+            _write_money_cell(ws_summary, tag_row, 4, tot_dec)
+            tag_row += 1
+    else:
+        _write_text_cell(ws_summary, tag_row, 1, "No tagged expenses in period")
 
     ws_summary.freeze_panes = "A8"
 
