@@ -374,7 +374,7 @@ export default function App() {
             onRefreshCounts={refreshCounts}
           />
         ) : activePage === "settings" ? (
-          <Settings />
+          <Settings onAccountDeleted={handleSignOut} />
         ) : (
           <Expenses
             onSelectReceipt={openReceiptDetail}

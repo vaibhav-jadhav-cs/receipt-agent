@@ -15,7 +15,7 @@ from refunds import (
     validate_document_type,
     validate_payment_method,
 )
-from utils import get_logger, utc_now_iso
+from utils import get_logger, is_account_deleting, utc_now_iso
 from validation import compute_dup_hash
 from vendor_key import normalize_vendor_key
 
@@ -38,6 +38,9 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     conditional put so retries never create duplicates or overwrite later edits.
     """
     user_id = event["userId"]
+    if is_account_deleting(user_id):
+        logger.info("Skipping SaveExpense while account deletion is in progress", extra={"userId": user_id})
+        return {"skipped": True, "reason": "ACCOUNT_DELETING"}
     receipt_id = event["receiptId"]
     raw_extraction = event.get("extraction") or {}
     categorization = event.get("categorization") or {}

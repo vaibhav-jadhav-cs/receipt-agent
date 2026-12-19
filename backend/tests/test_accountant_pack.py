@@ -505,7 +505,16 @@ def test_part_a_iam_and_s3_lifecycle_scoping() -> None:
     assert worker_props["EventInvokeConfig"]["MaximumRetryAttempts"] == 0
 
     stmts = worker_props["Policies"][0]["Statement"]
-    s3_resources = [json.dumps(s["Resource"]) for s in stmts if any(a.startswith("s3:") for a in s["Action"])]
-    assert any("uploads/*" in r for r in s3_resources)
-    assert any("exports/*" in r for r in s3_resources)
-    assert not any("processed/*" in r for r in s3_resources)
+    read_s3_resources = [
+        json.dumps(s["Resource"])
+        for s in stmts
+        if "s3:GetObject" in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
+    ]
+    write_s3_resources = [
+        json.dumps(s["Resource"])
+        for s in stmts
+        if "s3:PutObject" in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
+    ]
+    assert any("uploads/*" in r for r in read_s3_resources)
+    assert not any("processed/*" in r for r in read_s3_resources)
+    assert any("exports/*" in r for r in write_s3_resources)

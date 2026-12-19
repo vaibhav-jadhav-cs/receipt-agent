@@ -13,7 +13,7 @@ from analytics import ist_today, to_decimal
 from config import VAULT_PREFIX, get_warranty_items_table_name
 from db import put_warranty_item_if_not_exists
 from image_enhance import enhance_image_bytes, is_image_content_type
-from utils import get_logger, utc_now_iso
+from utils import get_logger, is_account_deleting, utc_now_iso
 from warranty import add_months_to_date
 
 logger = get_logger(__name__)
@@ -71,6 +71,9 @@ def create_enhanced_vault_copy(
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     """Create WarrantyItems records and optional enhanced archival copy."""
     user_id = event["userId"]
+    if is_account_deleting(user_id):
+        logger.info("Skipping CreateWarrantyItems while account deletion is in progress", extra={"userId": user_id})
+        return {"createdCount": 0, "skipped": True, "reason": "ACCOUNT_DELETING"}
     receipt_id = event["receiptId"]
     bucket = event.get("bucket") or ""
     original_key = event.get("key") or ""

@@ -29,6 +29,7 @@ from utils import (
     extract_request_id,
     extract_user_id,
     get_logger,
+    guard_not_deleting,
     json_response,
     parse_json_body,
     utc_now_iso,
@@ -222,6 +223,9 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         event.get("requestContext", {}).get("http", {}).get("method", "")
         or event.get("httpMethod", "")
     ).upper()
+    blocked = guard_not_deleting(user_id, method=method)
+    if blocked:
+        return blocked
     raw_path = event.get("rawPath") or event.get("path") or ""
     params = event.get("queryStringParameters") or {}
     path_params = event.get("pathParameters") or {}

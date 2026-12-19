@@ -446,6 +446,17 @@ export async function getExportJobStatus(jobId) {
   return apiFetch(`/jobs/${encodeURIComponent(jobId)}`, { method: "GET" });
 }
 
+export async function startDataExportJob() {
+  return apiFetch("/me/data-export", { method: "GET" });
+}
+
+export async function startDataDeleteJob({ confirm, deleteAccount = true }) {
+  return apiFetch("/me/data", {
+    method: "DELETE",
+    body: JSON.stringify({ confirm, deleteAccount }),
+  });
+}
+
 export async function getSubscriptions({ status = "" } = {}) {
   const qs = status && status !== "ALL" ? `?status=${encodeURIComponent(status)}` : "";
   return apiFetch(`/subscriptions${qs}`, { method: "GET" });

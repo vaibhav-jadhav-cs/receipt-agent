@@ -1,17 +1,24 @@
-"""Asynchronous Lambda worker executing ExportJobs (Part A: ACCOUNTANT_PACK; Part C adds DATA_EXPORT & DATA_DELETE)."""
+"""Asynchronous Lambda worker executing ExportJobs (ACCOUNTANT_PACK, DATA_EXPORT, DATA_DELETE)."""
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
+import time
+import zipfile
 from typing import Any
 
 import boto3
 from boto3.s3.transfer import TransferConfig
+from botocore.exceptions import ClientError
 
+from analytics import ist_now
 from config import (
     EXPORTS_PREFIX,
     JOB_EXPORTS_SUBPREFIX,
+    get_account_deletion_wait_seconds,
+    get_cognito_user_pool_id,
     get_export_jobs_table_name,
     get_export_max_receipts,
     get_export_max_zip_mb,
@@ -24,6 +31,9 @@ from db import (
     batch_get_receipts,
     claim_export_job_execution,
     complete_export_job,
+    delete_user_s3_prefix_all_versions,
+    delete_user_table_items_batched,
+    export_user_table_items,
     fail_export_job,
     get_export_job,
     query_expenses_by_date_range,
@@ -31,6 +41,7 @@ from db import (
 )
 from export_workbook import filter_for_export_status
 from pack_builder import ZipSizeLimitError, build_accountant_pack_zip_to_path
+from user_data_registry import USER_S3_PREFIXES, get_registered_user_tables
 from utils import get_logger, utc_now_iso
 
 logger = get_logger(__name__)
@@ -38,6 +49,10 @@ logger = get_logger(__name__)
 
 def _get_s3_client() -> Any:
     return boto3.client("s3")
+
+
+def _get_cognito_client() -> Any:
+    return boto3.client("cognito-idp")
 
 
 def _process_accountant_pack_job(user_id: str, job_id: str, job: dict[str, Any]) -> None:
@@ -142,37 +157,342 @@ def _process_accountant_pack_job(user_id: str, job_id: str, job: dict[str, Any])
     )
 
 
-def process_job(*, user_id: str, job_id: str) -> dict[str, Any]:
-    """Idempotent entry point to execute one ExportJobs task by `(user_id, job_id)`."""
+def _process_data_export_job(user_id: str, job_id: str) -> None:
+    """Export all user-owned registered DynamoDB tables (JSON, Decimals as strings) + original uploads into a ZIP."""
+    jobs_table = get_export_jobs_table_name()
+    bucket = get_receipts_bucket()
+    s3_client = _get_s3_client()
+    registered = get_registered_user_tables(for_export=True)
+
+    file_name = f"receipt_agent_my_data_{ist_now().strftime('%Y%m%d')}.zip"
+    result_key = f"{EXPORTS_PREFIX}/{user_id}/{JOB_EXPORTS_SUBPREFIX}/{job_id}/{file_name}"
+    table_counts: dict[str, int] = {}
+    uploaded_files_count = 0
+
+    with tempfile.TemporaryDirectory(dir="/tmp" if os.path.isdir("/tmp") else None) as tmp_dir:
+        zip_path = os.path.join(tmp_dir, file_name)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            total_tbls = max(1, len(registered))
+            for idx, entry in enumerate(registered, start=1):
+                logical = str(entry["logicalName"])
+                rows = export_user_table_items(
+                    entry["tableName"],
+                    user_id,
+                    sort_key_name=str(entry.get("sk") or ""),
+                )
+                table_counts[logical] = len(rows)
+                json_bytes = json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+                zf.writestr(f"tables/{logical}.json", json_bytes)
+                pct = 10 + int(45 * idx / total_tbls)
+                update_export_job_progress(
+                    jobs_table,
+                    user_id,
+                    job_id,
+                    progress=pct,
+                    step=f"Exported table {logical}",
+                    now_iso=utc_now_iso(),
+                )
+
+            update_export_job_progress(
+                jobs_table,
+                user_id,
+                job_id,
+                progress=65,
+                step="Packaging original uploaded receipt files",
+                now_iso=utc_now_iso(),
+            )
+            prefix = f"uploads/{user_id}/"
+            paginator = s3_client.get_paginator("list_objects_v2")
+            keys: list[str] = []
+            for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    if obj.get("Key"):
+                        keys.append(str(obj["Key"]))
+            keys.sort()
+
+            for k_idx, s3_key in enumerate(keys):
+                rel = s3_key[len(prefix) :].lstrip("/")
+                if not rel or ".." in rel:
+                    continue
+                local_tmp = os.path.join(tmp_dir, f"orig_{k_idx}.bin")
+                try:
+                    resp = s3_client.get_object(Bucket=bucket, Key=s3_key)
+                    body = resp["Body"]
+                    with open(local_tmp, "wb") as fh:
+                        while True:
+                            chunk = body.read(256 * 1024)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                    zf.write(local_tmp, arcname=f"uploads/{rel}")
+                    uploaded_files_count += 1
+                finally:
+                    if os.path.exists(local_tmp):
+                        os.remove(local_tmp)
+
+            readme_lines = [
+                "RECEIPT AGENT - PERSONAL DATA EXPORT",
+                "====================================",
+                f"Generated At (IST): {ist_now().strftime('%Y-%m-%d %H:%M:%S IST')}",
+                f"Original Files    : {uploaded_files_count}",
+                "",
+                "EXPORTED TABLES (JSON, Decimals encoded as strings):",
+                *[f"- {k}: {table_counts[k]} row(s)" for k in sorted(table_counts)],
+                "",
+                "Note: Internal rate-limit counters, deduplication hashes, and secrets are excluded.",
+                "",
+            ]
+            zf.writestr("README.txt", "\n".join(readme_lines).encode("utf-8"))
+
+        update_export_job_progress(
+            jobs_table,
+            user_id,
+            job_id,
+            progress=92,
+            step="Uploading personal data archive to S3",
+            now_iso=utc_now_iso(),
+        )
+        transfer_cfg = TransferConfig(
+            multipart_threshold=8 * 1024 * 1024,
+            multipart_chunksize=8 * 1024 * 1024,
+            max_concurrency=2,
+            use_threads=False,
+        )
+        s3_client.upload_file(
+            zip_path,
+            bucket,
+            result_key,
+            ExtraArgs={
+                "ContentType": "application/zip",
+                "Tagging": "job-export=true",
+            },
+            Config=transfer_cfg,
+        )
+
+    complete_export_job(
+        jobs_table,
+        user_id,
+        job_id,
+        now_iso=utc_now_iso(),
+        step="Personal data export ready",
+        result_key=result_key,
+        result_file_name=file_name,
+        counts={**table_counts, "uploadedFiles": uploaded_files_count},
+    )
+
+
+def _process_data_delete_job(
+    user_id: str,
+    job_id: str,
+    job: dict[str, Any],
+    *,
+    sleep_fn: Any = time.sleep,
+) -> None:
+    """
+    Resumable, idempotent account deletion:
+    1. Delete all registered tables (except UserPrefs lock & active ExportJobs row) with progress checkpoints
+    2. Delete all user S3 objects + versions under uploads/, processed/, vault/, exports/
+    3. Wait 90s verification window and run second verification pass for late pipeline writes, then delete UserPrefs
+    4. Optionally perform global sign-out + AdminDeleteUser in Cognito
+    """
+    jobs_table = get_export_jobs_table_name()
+    bucket = get_receipts_bucket()
+    s3_client = _get_s3_client()
+    params = dict(job.get("params") or {})
+    delete_account = bool(params.get("deleteAccount", False))
+
+    registered = get_registered_user_tables(for_export=False)
+    completed_tables = set(str(t) for t in (job.get("completedTables") or []))
+    table_counts: dict[str, int] = {
+        str(k): int(v) for k, v in (job.get("tableCounts") or {}).items()
+    }
+
+    pass1_tables = [e for e in registered if not bool(e.get("deferToFinalPass"))]
+    total_steps = max(1, len(pass1_tables))
+
+    for idx, entry in enumerate(pass1_tables, start=1):
+        logical = str(entry["logicalName"])
+        if logical in completed_tables:
+            continue
+        deleted = delete_user_table_items_batched(
+            entry["tableName"],
+            user_id,
+            sort_key_name=str(entry.get("sk") or ""),
+            exclude_sk_value=job_id if bool(entry.get("excludeActiveJob")) else None,
+        )
+        table_counts[logical] = table_counts.get(logical, 0) + deleted
+        completed_tables.add(logical)
+        pct = 10 + int(45 * idx / total_steps)
+        update_export_job_progress(
+            jobs_table,
+            user_id,
+            job_id,
+            progress=pct,
+            step=f"Removed records from {logical}",
+            now_iso=utc_now_iso(),
+            extra_attrs={
+                "completedTables": sorted(completed_tables),
+                "tableCounts": table_counts,
+            },
+        )
+
+    update_export_job_progress(
+        jobs_table,
+        user_id,
+        job_id,
+        progress=60,
+        step="Deleting stored files and vault copies from S3",
+        now_iso=utc_now_iso(),
+    )
+    s3_deleted = 0
+    for prefix_root in USER_S3_PREFIXES:
+        s3_deleted += delete_user_s3_prefix_all_versions(
+            s3_client,
+            bucket,
+            f"{prefix_root}/{user_id}/",
+        )
+    table_counts["S3Objects"] = table_counts.get("S3Objects", 0) + s3_deleted
+
+    wait_seconds = get_account_deletion_wait_seconds()
+    update_export_job_progress(
+        jobs_table,
+        user_id,
+        job_id,
+        progress=75,
+        step=f"Waiting {wait_seconds}s before verification cleanup pass",
+        now_iso=utc_now_iso(),
+    )
+    if wait_seconds > 0:
+        sleep_fn(wait_seconds)
+
+    update_export_job_progress(
+        jobs_table,
+        user_id,
+        job_id,
+        progress=85,
+        step="Running second verification cleanup pass",
+        now_iso=utc_now_iso(),
+    )
+    # Verification pass cleans any late writes from in-flight pipeline runs, then removes UserPrefs
+    for entry in registered:
+        logical = str(entry["logicalName"])
+        deleted_pass2 = delete_user_table_items_batched(
+            entry["tableName"],
+            user_id,
+            sort_key_name=str(entry.get("sk") or ""),
+            exclude_sk_value=job_id if bool(entry.get("excludeActiveJob")) else None,
+        )
+        table_counts[logical] = table_counts.get(logical, 0) + deleted_pass2
+
+    for prefix_root in USER_S3_PREFIXES:
+        table_counts["S3Objects"] += delete_user_s3_prefix_all_versions(
+            s3_client,
+            bucket,
+            f"{prefix_root}/{user_id}/",
+        )
+
+    if delete_account:
+        pool_id = get_cognito_user_pool_id()
+        if not pool_id:
+            raise RuntimeError("COGNITO_USER_POOL_ID_NOT_CONFIGURED")
+        update_export_job_progress(
+            jobs_table,
+            user_id,
+            job_id,
+            progress=95,
+            step="Signing out sessions and deleting Cognito account",
+            now_iso=utc_now_iso(),
+        )
+        cog = _get_cognito_client()
+        try:
+            cog.admin_user_global_sign_out(UserPoolId=pool_id, Username=user_id)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "UserNotFoundException":
+                raise
+        try:
+            cog.admin_delete_user(UserPoolId=pool_id, Username=user_id)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "UserNotFoundException":
+                raise
+        table_counts["CognitoAccountDeleted"] = 1
+
+    complete_export_job(
+        jobs_table,
+        user_id,
+        job_id,
+        now_iso=utc_now_iso(),
+        step="Account data deletion completed",
+        counts=table_counts,
+    )
+
+
+def process_job(
+    *,
+    user_id: str,
+    job_id: str,
+    sleep_fn: Any = time.sleep,
+) -> dict[str, Any]:
+    """Idempotent & resumable entry point to execute one ExportJobs task by `(user_id, job_id)`."""
     jobs_table = get_export_jobs_table_name()
     job = get_export_job(jobs_table, user_id, job_id)
     if not job:
         logger.warning("Async job not found", extra={"userId": user_id, "jobId": job_id})
         return {"skipped": True, "reason": "NOT_FOUND"}
 
-    if str(job.get("status") or "").upper() in ("DONE", "RUNNING", "FAILED"):
+    cur_status = str(job.get("status") or "").upper()
+    job_type = str(job.get("type") or "").upper()
+
+    if cur_status == "DONE":
+        return {"skipped": True, "reason": "ALREADY_DONE"}
+
+    if cur_status == "QUEUED":
+        claimed = claim_export_job_execution(
+            jobs_table,
+            user_id,
+            job_id,
+            now_iso=utc_now_iso(),
+            step=f"Starting {job_type}",
+        )
+        if not claimed:
+            return {"skipped": True, "reason": "CLAIM_LOST"}
+    elif cur_status == "FAILED" and job_type == "DATA_DELETE":
+        # Resumable DATA_DELETE recovery path from per-table checkpoint
+        claimed = update_export_job_progress(
+            jobs_table,
+            user_id,
+            job_id,
+            progress=int(job.get("progress") or 10),
+            step="Resuming data deletion",
+            now_iso=utc_now_iso(),
+        )
+        if claimed:
+            claimed = get_export_job(jobs_table, user_id, job_id)
+            from db import get_dynamodb_resource
+
+            get_dynamodb_resource().Table(jobs_table).update_item(
+                Key={"userId": user_id, "jobId": job_id},
+                UpdateExpression="SET #st = :r, errorCode = :none",
+                ExpressionAttributeNames={"#st": "status"},
+                ExpressionAttributeValues={":r": "RUNNING", ":none": None},
+            )
+            claimed["status"] = "RUNNING"
+    else:
         logger.info(
             "Skipping non-QUEUED job for idempotency",
-            extra={"userId": user_id, "jobId": job_id, "status": job.get("status")},
+            extra={"userId": user_id, "jobId": job_id, "status": cur_status},
         )
-        return {"skipped": True, "reason": f"ALREADY_{job.get('status')}"}
+        return {"skipped": True, "reason": f"ALREADY_{cur_status}"}
 
-    claimed = claim_export_job_execution(
-        jobs_table,
-        user_id,
-        job_id,
-        now_iso=utc_now_iso(),
-        step=f"Starting {job.get('type')}",
-    )
-    if not claimed:
-        return {"skipped": True, "reason": "CLAIM_LOST"}
-
-    job_type = str(claimed.get("type") or "").upper()
     try:
         if job_type == "ACCOUNTANT_PACK":
-            _process_accountant_pack_job(user_id, job_id, claimed)
+            _process_accountant_pack_job(user_id, job_id, claimed or job)
+        elif job_type == "DATA_EXPORT":
+            _process_data_export_job(user_id, job_id)
+        elif job_type == "DATA_DELETE":
+            _process_data_delete_job(user_id, job_id, claimed or job, sleep_fn=sleep_fn)
         else:
             raise ValueError("UNSUPPORTED_JOB_TYPE")
+
         logger.info(
             "Completed async job",
             extra={"userId": user_id, "jobId": job_id, "jobType": job_type},
@@ -187,10 +507,6 @@ def process_job(*, user_id: str, job_id: str) -> dict[str, Any]:
             step="Archive exceeded maximum ZIP size limit",
             now_iso=utc_now_iso(),
         )
-        logger.warning(
-            "Accountant pack exceeded max ZIP size",
-            extra={"userId": user_id, "jobId": job_id},
-        )
         return {"ok": False, "errorCode": "ZIP_SIZE_LIMIT_EXCEEDED"}
     except ValueError as exc:
         code = str(exc) if str(exc).isupper() else "INVALID_JOB_PARAMS"
@@ -201,10 +517,6 @@ def process_job(*, user_id: str, job_id: str) -> dict[str, Any]:
             error_code=code,
             step="Job failed validation",
             now_iso=utc_now_iso(),
-        )
-        logger.warning(
-            "Async job failed validation",
-            extra={"userId": user_id, "jobId": job_id, "errorCode": code},
         )
         return {"ok": False, "errorCode": code}
     except Exception as exc:

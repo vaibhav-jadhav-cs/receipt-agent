@@ -181,6 +181,12 @@ Parameters:
     MinValue: 1
     Description: Maximum number of Accountant Pack jobs per user per UTC day.
 
+  DataExportsPerUserPerDay:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Maximum number of Privacy Data Export jobs per user per UTC day.
+
   JobsEphemeralStorageMB:
     Type: Number
     Default: 2048
@@ -824,11 +830,17 @@ Resources:
           RECEIPTS_TABLE: !Ref ReceiptsTable
           RECEIPT_HASHES_TABLE: !Ref ReceiptHashesTable
           USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
           MAX_UPLOADS_PER_USER_PER_DAY: !Ref MaxUploadsPerUserPerDay
           PRESIGN_RATE_PER_MINUTE: !Ref PresignRatePerMinute
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowPutReceiptUploadsOnly
               Effect: Allow
               Action:
@@ -984,9 +996,15 @@ Resources:
           REFUND_EXPECTED_DAYS: !Ref RefundExpectedDays
           PRICE_ITEMS_TABLE: !Ref PriceItemsTable
           PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowExpenseReadWriteAndBatch
               Effect: Allow
               Action:
@@ -1094,9 +1112,15 @@ Resources:
           CATEGORIES_TABLE: !Ref CategoriesTable
           CORRECTIONS_TABLE: !Ref CorrectionsTable
           EXPENSES_TABLE: !Ref ExpensesTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowManageUserCategories
               Effect: Allow
               Action:
@@ -1255,10 +1279,16 @@ Resources:
           WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
           PRICE_ITEMS_TABLE: !Ref PriceItemsTable
           PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
           MAX_CHAT_MESSAGES_PER_USER_PER_DAY: !Ref MaxChatMessagesPerUserPerDay
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowReadExpensesOnly
               Effect: Allow
               Action:
@@ -1374,9 +1404,15 @@ Resources:
           EXPENSES_TABLE: !Ref ExpensesTable
           CATEGORIES_TABLE: !Ref CategoriesTable
           CORRECTIONS_TABLE: !Ref CorrectionsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowManageExpenseDrafts
               Effect: Allow
               Action:
@@ -1447,40 +1483,68 @@ Resources:
       EventInvokeConfig:
         MaximumRetryAttempts: 0
         MaximumEventAgeInSeconds: 3600
-      Description: Async worker building Accountant Pack ZIPs in /tmp (multipart upload to S3).
+      Description: Async worker for Accountant Pack ZIPs, Privacy Data Export ZIPs, and verified Account Data Deletion.
       Environment:
         Variables:
           EXPORT_JOBS_TABLE: !Ref ExportJobsTable
           EXPENSES_TABLE: !Ref ExpensesTable
           RECEIPTS_TABLE: !Ref ReceiptsTable
+          CATEGORIES_TABLE: !Ref CategoriesTable
+          CORRECTIONS_TABLE: !Ref CorrectionsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          CHAT_SESSIONS_TABLE: !Ref ChatSessionsTable
+          INSIGHTS_TABLE: !Ref InsightsTable
+          BUDGETS_TABLE: !Ref BudgetsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          MONTHLY_SUMMARIES_TABLE: !Ref MonthlySummariesTable
+          RECEIPT_HASHES_TABLE: !Ref ReceiptHashesTable
+          EXPENSE_DRAFTS_TABLE: !Ref ExpenseDraftsTable
+          SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
+          COGNITO_USER_POOL_ID: !Ref CognitoUserPool
           RECEIPTS_BUCKET: !Ref ReceiptsBucket
           EXPORT_MAX_RECEIPTS: !Ref ExportMaxReceipts
           EXPORT_MAX_ZIP_MB: !Ref ExportMaxZipMB
       Policies:
         - Version: "2012-10-17"
           Statement:
-            - Sid: AllowUpdateExportJobsStatus
+            - Sid: AllowManageExportJobsStatusAndCleanup
               Effect: Allow
               Action:
                 - dynamodb:GetItem
                 - dynamodb:Query
                 - dynamodb:UpdateItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:DeleteItem
               Resource: !GetAtt ExportJobsTable.Arn
-            - Sid: AllowReadExpensesForPack
+            - Sid: AllowReadExportAndDeleteUserTables
               Effect: Allow
               Action:
                 - dynamodb:Query
                 - dynamodb:GetItem
                 - dynamodb:BatchGetItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:DeleteItem
               Resource:
                 - !GetAtt ExpensesTable.Arn
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
-            - Sid: AllowReadReceiptsMetadataForPack
-              Effect: Allow
-              Action:
-                - dynamodb:GetItem
-                - dynamodb:BatchGetItem
-              Resource: !GetAtt ReceiptsTable.Arn
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt CategoriesTable.Arn
+                - !GetAtt CorrectionsTable.Arn
+                - !GetAtt UsageCountersTable.Arn
+                - !GetAtt ChatSessionsTable.Arn
+                - !GetAtt InsightsTable.Arn
+                - !GetAtt BudgetsTable.Arn
+                - !GetAtt UserPrefsTable.Arn
+                - !GetAtt WarrantyItemsTable.Arn
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt MonthlySummariesTable.Arn
+                - !GetAtt ReceiptHashesTable.Arn
+                - !GetAtt ExpenseDraftsTable.Arn
+                - !GetAtt SubscriptionsTable.Arn
             - Sid: AllowReadOriginalReceiptsOnly
               Effect: Allow
               Action:
@@ -1492,6 +1556,35 @@ Resources:
                 - s3:PutObject
                 - s3:PutObjectTagging
               Resource: !Sub "${ReceiptsBucket.Arn}/exports/*"
+            - Sid: AllowListUserPrefixesForAccountDeletion
+              Effect: Allow
+              Action:
+                - s3:ListBucket
+                - s3:ListBucketVersions
+              Resource: !GetAtt ReceiptsBucket.Arn
+              Condition:
+                StringLike:
+                  s3:prefix:
+                    - "uploads/*"
+                    - "processed/*"
+                    - "vault/*"
+                    - "exports/*"
+            - Sid: AllowDeleteUserS3ObjectsAndVersions
+              Effect: Allow
+              Action:
+                - s3:DeleteObject
+                - s3:DeleteObjectVersion
+              Resource:
+                - !Sub "${ReceiptsBucket.Arn}/uploads/*"
+                - !Sub "${ReceiptsBucket.Arn}/processed/*"
+                - !Sub "${ReceiptsBucket.Arn}/vault/*"
+                - !Sub "${ReceiptsBucket.Arn}/exports/*"
+            - Sid: AllowGlobalSignOutAndDeleteCognitoUser
+              Effect: Allow
+              Action:
+                - cognito-idp:AdminUserGlobalSignOut
+                - cognito-idp:AdminDeleteUser
+              Resource: !GetAtt CognitoUserPool.Arn
 
   JobsApiFunction:
     Type: AWS::Serverless::Function
@@ -1500,16 +1593,18 @@ Resources:
       CodeUri: backend/functions/jobs_api/
       Timeout: 15
       MemorySize: 256
-      Description: Queue async Accountant Pack jobs and fetch job status with fresh 15m presigned URLs.
+      Description: Queue async Accountant Pack, Privacy Data Export, and Data Deletion jobs and fetch status/URLs.
       Environment:
         Variables:
           EXPORT_JOBS_TABLE: !Ref ExportJobsTable
           EXPENSES_TABLE: !Ref ExpensesTable
           USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
           RECEIPTS_BUCKET: !Ref ReceiptsBucket
           JOBS_WORKER_FUNCTION_NAME: !Ref JobsWorkerFunction
           EXPORT_MAX_RECEIPTS: !Ref ExportMaxReceipts
           PACKS_PER_USER_PER_DAY: !Ref PacksPerUserPerDay
+          DATA_EXPORTS_PER_USER_PER_DAY: !Ref DataExportsPerUserPerDay
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1521,6 +1616,13 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt ExportJobsTable.Arn
+            - Sid: AllowManageUserDeletionFlag
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowCountExpensesForPack
               Effect: Allow
               Action:
@@ -1528,7 +1630,7 @@ Resources:
               Resource:
                 - !GetAtt ExpensesTable.Arn
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
-            - Sid: AllowIncrementPackDailyCounter
+            - Sid: AllowIncrementPackAndDataExportDailyCounters
               Effect: Allow
               Action:
                 - dynamodb:GetItem
@@ -1551,6 +1653,18 @@ Resources:
             ApiId: !Ref ReceiptApi
             Path: /exports/accountant-pack
             Method: POST
+        StartMyDataExport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/data-export
+            Method: GET
+        DeleteMyData:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/data
+            Method: DELETE
         GetJobStatus:
           Type: HttpApi
           Properties:
@@ -1702,9 +1816,15 @@ Resources:
           RECEIPTS_BUCKET: !Ref ReceiptsBucket
           EXPENSES_TABLE: !Ref ExpensesTable
           WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowManageOwnWarrantyItems
               Effect: Allow
               Action:
@@ -1988,9 +2108,15 @@ Resources:
           PRICE_INCREASE_MIN_INR: !Ref PriceIncreaseMinInr
           SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
           SUBSCRIPTION_CANCEL_GRACE_DAYS: !Ref SubscriptionCancelGraceDays
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowReadExpensesForInsights
               Effect: Allow
               Action:
@@ -2071,9 +2197,15 @@ Resources:
           INSIGHTS_TABLE: !Ref InsightsTable
           USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
           SUBSCRIPTION_CANCEL_GRACE_DAYS: !Ref SubscriptionCancelGraceDays
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowManageSubscriptions
               Effect: Allow
               Action:
@@ -2152,9 +2284,15 @@ Resources:
           BUDGETS_TABLE: !Ref BudgetsTable
           CATEGORIES_TABLE: !Ref CategoriesTable
           EXPENSES_TABLE: !Ref ExpensesTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowManageUserBudgets
               Effect: Allow
               Action:
@@ -2212,9 +2350,15 @@ Resources:
         Variables:
           RECEIPTS_TABLE: !Ref ReceiptsTable
           STATE_MACHINE_ARN: !Ref ProcessReceiptStateMachine
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowUpdateReceiptStatus
               Effect: Allow
               Action:
@@ -2472,9 +2616,15 @@ Resources:
       Environment:
         Variables:
           EXPENSES_TABLE: !Ref ExpensesTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowPutExpenseRecord
               Effect: Allow
               Action:
@@ -2555,9 +2705,15 @@ Resources:
       Environment:
         Variables:
           WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowPutWarrantyItemsOnly
               Effect: Allow
               Action:
@@ -2597,9 +2753,15 @@ Resources:
           GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
           CATEGORIZER_MODEL_ID: !Ref CategorizerModelId
           CHAT_MODEL_ID: !Ref ChatModelId
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowReadExpenseForPriceSync
               Effect: Allow
               Action:
@@ -2658,9 +2820,15 @@ Resources:
         Variables:
           PRICE_ITEMS_TABLE: !Ref PriceItemsTable
           PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
+            - Sid: AllowCheckUserDeletionStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
             - Sid: AllowManageOwnPriceWatchData
               Effect: Allow
               Action:

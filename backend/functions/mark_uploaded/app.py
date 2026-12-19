@@ -16,7 +16,7 @@ from config import (
 )
 from db import mark_receipt_uploaded
 from models import parse_receipt_s3_key
-from utils import get_logger, utc_now_iso
+from utils import get_logger, is_account_deleting, utc_now_iso
 
 logger = get_logger(__name__)
 
@@ -57,6 +57,10 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             continue
 
         user_id, receipt_id = parsed
+        if is_account_deleting(user_id):
+            logger.info("Skipping S3 upload trigger while account deletion is in progress", extra={"userId": user_id})
+            skipped += 1
+            continue
         decoded_key = unquote_plus(raw_key)
         content_type = _infer_content_type(decoded_key)
 

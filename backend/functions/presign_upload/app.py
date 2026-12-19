@@ -36,6 +36,7 @@ from utils import (
     extract_request_id,
     extract_user_id,
     get_logger,
+    guard_not_deleting,
     json_response,
     parse_json_body,
     utc_now_iso,
@@ -61,6 +62,10 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     if not user_id:
         logger.warning("Missing JWT sub claim", extra={"requestId": request_id})
         return error_response(401, "UNAUTHORIZED", "Missing authenticated user claim.")
+
+    blocked = guard_not_deleting(user_id)
+    if blocked:
+        return blocked
 
     try:
         payload = parse_json_body(event)

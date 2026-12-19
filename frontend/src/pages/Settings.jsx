@@ -4,9 +4,12 @@ import {
   deleteCategory,
   deleteRule,
   getCategories,
+  getExportJobStatus,
   getMyPrefs,
   listRules,
   sendTestEmail,
+  startDataDeleteJob,
+  startDataExportJob,
   updateMyPrefs,
 } from "../api/client";
 
@@ -18,7 +21,7 @@ const ALERT_TYPE_LABELS = [
   { key: "PRICE_INCREASE", label: "Unit price increase above threshold" },
 ];
 
-export default function Settings() {
+export default function Settings({ onAccountDeleted }) {
   const [activeTab, setActiveTab] = useState("categories");
   const [categories, setCategories] = useState([]);
   const [rules, setRules] = useState([]);
@@ -31,6 +34,12 @@ export default function Settings() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
+  const [exportJob, setExportJob] = useState(null);
+  const [exportStarting, setExportStarting] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [deleteCognitoAccount, setDeleteCognitoAccount] = useState(true);
+  const [deleteJob, setDeleteJob] = useState(null);
+  const [deleteStarting, setDeleteStarting] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -55,6 +64,92 @@ export default function Settings() {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!exportJob?.jobId) return undefined;
+    if (exportJob.status === "DONE" || exportJob.status === "FAILED") return undefined;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await getExportJobStatus(exportJob.jobId);
+        if (active && res?.job) {
+          setExportJob(res.job);
+        }
+      } catch (err) {
+        if (active) setError(err.message || "Failed to poll data export status.");
+      }
+    }, 2000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [exportJob]);
+
+  useEffect(() => {
+    if (!deleteJob?.jobId) return undefined;
+    if (deleteJob.status === "DONE" || deleteJob.status === "FAILED") return undefined;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await getExportJobStatus(deleteJob.jobId);
+        if (active && res?.job) {
+          setDeleteJob(res.job);
+          if (res.job.status === "DONE" && typeof onAccountDeleted === "function") {
+            setTimeout(() => {
+              onAccountDeleted();
+            }, 2500);
+          }
+        }
+      } catch (err) {
+        if (active) setError(err.message || "Failed to poll account deletion status.");
+      }
+    }, 2000);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [deleteJob, onAccountDeleted]);
+
+  async function handleStartDataExport() {
+    setExportStarting(true);
+    setError("");
+    setInfo("");
+    try {
+      const res = await startDataExportJob();
+      if (res?.job) {
+        setExportJob(res.job);
+        setInfo("Preparing your personal data archive...");
+      }
+    } catch (err) {
+      setError(err.message || "Failed to start data export.");
+    } finally {
+      setExportStarting(false);
+    }
+  }
+
+  async function handleStartDataDelete(event) {
+    event.preventDefault();
+    if (deleteConfirmText.trim() !== "DELETE MY DATA") {
+      setError('Please type "DELETE MY DATA" exactly to confirm permanent deletion.');
+      return;
+    }
+    setDeleteStarting(true);
+    setError("");
+    setInfo("");
+    try {
+      const res = await startDataDeleteJob({
+        confirm: deleteConfirmText.trim(),
+        deleteAccount: deleteCognitoAccount,
+      });
+      if (res?.job) {
+        setDeleteJob(res.job);
+      }
+    } catch (err) {
+      setError(err.message || "Failed to start account data deletion.");
+    } finally {
+      setDeleteStarting(false);
+    }
+  }
 
   async function handleAddCategory(event) {
     event.preventDefault();
@@ -127,7 +222,7 @@ export default function Settings() {
         </button>
       </div>
 
-      <div className="tab-row" role="tablist" aria-label="Settings sections" style={{ maxWidth: "520px" }}>
+      <div className="tab-row" role="tablist" aria-label="Settings sections" style={{ maxWidth: "660px", flexWrap: "wrap" }}>
         <button
           type="button"
           role="tab"
@@ -154,6 +249,15 @@ export default function Settings() {
           onClick={() => setActiveTab("notifications")}
         >
           Reminders
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "privacy"}
+          className={`tab-btn ${activeTab === "privacy" ? "tab-btn-active" : ""}`}
+          onClick={() => setActiveTab("privacy")}
+        >
+          Privacy &amp; data
         </button>
       </div>
 
@@ -444,6 +548,145 @@ export default function Settings() {
           >
             {busy ? "Sending..." : "Send test email"}
           </button>
+        </div>
+      )}
+
+      {!loading && activeTab === "privacy" && (
+        <div style={{ display: "grid", gap: "1.25rem", marginTop: "0.75rem" }}>
+          <div className="card" style={{ background: "#f9fafb", marginBottom: 0 }}>
+            <h3 style={{ marginTop: 0 }}>Download my data</h3>
+            <p className="muted">
+              Generates a ZIP archive containing JSON exports of your expenses, receipts, GST breakup,
+              warranties, budgets, subscriptions, price memory, chat history, monthly summaries, and
+              preferences, plus all original uploaded receipt files.
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={exportStarting || (exportJob && (exportJob.status === "QUEUED" || exportJob.status === "RUNNING"))}
+              onClick={handleStartDataExport}
+            >
+              {exportStarting
+                ? "Starting..."
+                : exportJob && (exportJob.status === "QUEUED" || exportJob.status === "RUNNING")
+                  ? `Preparing (${exportJob.progress ?? 0}%)...`
+                  : "Download my data"}
+            </button>
+
+            {exportJob && (
+              <div style={{ marginTop: "0.9rem" }} aria-live="polite">
+                <div className="muted" style={{ fontSize: "0.85rem", marginBottom: "0.35rem" }}>
+                  Status: <strong>{exportJob.status}</strong> — {exportJob.step || "Working"} ({exportJob.progress ?? 0}%)
+                </div>
+                <progress max="100" value={exportJob.progress ?? 0} style={{ width: "100%" }} />
+                {exportJob.status === "DONE" && exportJob.downloadUrl && (
+                  <div style={{ marginTop: "0.75rem" }}>
+                    <a
+                      href={exportJob.downloadUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-primary btn-sm"
+                    >
+                      Download ZIP Archive
+                    </a>
+                    <p className="muted" style={{ fontSize: "0.8rem", marginTop: "0.35rem" }}>
+                      Download link expires in 15 minutes; the archive expires from S3 after 2 days.
+                    </p>
+                  </div>
+                )}
+                {exportJob.status === "FAILED" && (
+                  <div className="alert alert-error" style={{ marginTop: "0.75rem" }} role="alert">
+                    Data export failed ({exportJob.errorCode || "EXPORT_FAILED"}). Please try again.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div
+            className="card"
+            style={{
+              borderColor: "#dc2626",
+              background: "#fef2f2",
+              marginBottom: 0,
+            }}
+          >
+            <h3 style={{ marginTop: 0, color: "#991b1b" }}>Danger Zone — Delete my data</h3>
+            <p style={{ color: "#7f1d1d" }}>
+              <strong>This action is permanent and cannot be undone.</strong> Once started, all write
+              actions and new uploads are blocked while your data is wiped and verified across two passes.
+            </p>
+            <ul style={{ color: "#7f1d1d", fontSize: "0.9rem", paddingLeft: "1.25rem" }}>
+              <li>All uploaded receipt files, enhanced warranty proofs, processed JSONs, and exports in S3</li>
+              <li>All expenses, GST records, receipts, line items, and drafts</li>
+              <li>All categories, learned rules, budgets, subscriptions, warranties, price items, and chat sessions</li>
+              <li>All monthly summaries, insights, and notification preferences</li>
+              {deleteCognitoAccount && <li>Your Cognito login account (global sign-out and user deletion)</li>}
+            </ul>
+
+            <form onSubmit={handleStartDataDelete} style={{ display: "grid", gap: "0.75rem", marginTop: "0.75rem" }}>
+              <label className="checkbox-inline" htmlFor="delete-cognito-checkbox">
+                <input
+                  id="delete-cognito-checkbox"
+                  type="checkbox"
+                  checked={deleteCognitoAccount}
+                  disabled={deleteStarting || Boolean(deleteJob && deleteJob.status !== "FAILED")}
+                  onChange={(e) => setDeleteCognitoAccount(e.target.checked)}
+                />
+                <span>Also permanently delete my login account</span>
+              </label>
+
+              <div className="field" style={{ maxWidth: "360px", marginBottom: 0 }}>
+                <label htmlFor="delete-confirm-input">
+                  Type <code>DELETE MY DATA</code> to confirm
+                </label>
+                <input
+                  id="delete-confirm-input"
+                  type="text"
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="DELETE MY DATA"
+                  disabled={deleteStarting || Boolean(deleteJob && deleteJob.status !== "FAILED")}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div>
+                <button
+                  type="submit"
+                  className="btn"
+                  style={{ background: "#b91c1c", color: "#fff", border: "1px solid #991b1b" }}
+                  disabled={
+                    deleteConfirmText.trim() !== "DELETE MY DATA" ||
+                    deleteStarting ||
+                    Boolean(deleteJob && (deleteJob.status === "QUEUED" || deleteJob.status === "RUNNING" || deleteJob.status === "DONE"))
+                  }
+                >
+                  {deleteStarting ? "Starting deletion..." : "Delete my data permanently"}
+                </button>
+              </div>
+            </form>
+
+            {deleteJob && (
+              <div style={{ marginTop: "0.9rem" }} aria-live="polite">
+                <div style={{ fontSize: "0.85rem", marginBottom: "0.35rem", color: "#7f1d1d" }}>
+                  Deletion Status: <strong>{deleteJob.status}</strong> — {deleteJob.step || "Working"} ({deleteJob.progress ?? 0}%)
+                </div>
+                <progress max="100" value={deleteJob.progress ?? 0} style={{ width: "100%" }} />
+                {deleteJob.status === "DONE" && (
+                  <div className="alert alert-success" style={{ marginTop: "0.75rem" }} role="status">
+                    All data removed ({deleteJob.summary?.totalTableItemsDeleted ?? 0} database items,{" "}
+                    {deleteJob.summary?.totalS3ObjectsDeleted ?? 0} S3 object versions). Signing you out...
+                  </div>
+                )}
+                {deleteJob.status === "FAILED" && (
+                  <div className="alert alert-error" style={{ marginTop: "0.75rem" }} role="alert">
+                    Deletion failed ({deleteJob.errorCode || "DELETE_FAILED"}). You can retry safely; completed tables are checkpointed.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </section>

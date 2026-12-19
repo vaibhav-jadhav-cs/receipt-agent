@@ -3075,3 +3075,188 @@ def delete_subscription(table_name: str, user_id: str, subscription_id: str) -> 
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             return False
         raise
+
+
+# ---------------------------------------------------------------------------
+# Feature 10 Part C: Privacy Data Export & Account Deletion helpers
+# ---------------------------------------------------------------------------
+
+
+def set_user_deletion_in_progress(
+    table_name: str,
+    user_id: str,
+    *,
+    in_progress: bool,
+    now_iso: str,
+    job_id: str | None = None,
+) -> None:
+    """Set deletionInProgress flag on UserPrefs so all writes refuse with 423 ACCOUNT_DELETING."""
+    table = get_dynamodb_resource().Table(table_name)
+    set_parts = [
+        "deletionInProgress = :flag",
+        "updatedAt = :now",
+        "createdAt = if_not_exists(createdAt, :now)",
+    ]
+    values: dict[str, Any] = {
+        ":flag": bool(in_progress),
+        ":now": now_iso,
+    }
+    if job_id is not None:
+        set_parts.append("deletionJobId = :jid")
+        values[":jid"] = job_id
+    table.update_item(
+        Key={"userId": user_id},
+        UpdateExpression="SET " + ", ".join(set_parts),
+        ExpressionAttributeValues=values,
+    )
+
+
+def is_user_deletion_in_progress(table_name: str, user_id: str) -> bool:
+    """Return True if UserPrefs.deletionInProgress is set for `user_id`."""
+    if not table_name or not user_id:
+        return False
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        resp = table.get_item(
+            Key={"userId": user_id},
+            ProjectionExpression="userId, deletionInProgress",
+        )
+        item = resp.get("Item")
+        return bool(item and item.get("deletionInProgress") is True)
+    except ClientError:
+        return False
+
+
+def export_user_table_items(
+    table_name: str,
+    user_id: str,
+    *,
+    sort_key_name: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Paginated query of all items strictly matching `userId == user_id`, serialized with Decimals as strings
+    and sorted deterministically by sort key.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("userId").eq(user_id)}
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+
+    serialized = [serialize_dynamodb_item(it) for it in items]
+    if sort_key_name:
+        serialized.sort(key=lambda r: str(r.get(sort_key_name) or ""))
+    return serialized
+
+
+def delete_user_table_items_batched(
+    table_name: str,
+    user_id: str,
+    *,
+    sort_key_name: str = "",
+    exclude_sk_value: str | None = None,
+) -> int:
+    """
+    Paginated query + BatchWriteItem delete (chunks of 25 with exponential backoff on UnprocessedItems)
+    strictly scoped to `Key('userId').eq(user_id)`. Returns number of deleted records.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    keys_to_delete: list[dict[str, Any]] = []
+
+    if sort_key_name:
+        query_kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("userId").eq(user_id),
+            "ProjectionExpression": "userId, #sk",
+            "ExpressionAttributeNames": {"#sk": sort_key_name},
+        }
+        while True:
+            resp = table.query(**query_kwargs)
+            for it in resp.get("Items", []):
+                sk_val = it.get(sort_key_name)
+                if sk_val is None:
+                    continue
+                if exclude_sk_value is not None and str(sk_val) == exclude_sk_value:
+                    continue
+                keys_to_delete.append({"userId": user_id, sort_key_name: sk_val})
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+    else:
+        resp = table.get_item(Key={"userId": user_id}, ProjectionExpression="userId")
+        if resp.get("Item"):
+            keys_to_delete.append({"userId": user_id})
+
+    if not keys_to_delete:
+        return 0
+
+    resource = get_dynamodb_resource()
+    deleted_count = 0
+
+    for i in range(0, len(keys_to_delete), 25):
+        chunk = keys_to_delete[i : i + 25]
+        unprocessed = [{"DeleteRequest": {"Key": key_map}} for key_map in chunk]
+        attempt = 0
+        while unprocessed and attempt < 5:
+            resp = resource.batch_write_item(RequestItems={table_name: unprocessed})
+            remaining = (resp.get("UnprocessedItems") or {}).get(table_name, [])
+            deleted_count += len(unprocessed) - len(remaining)
+            unprocessed = list(remaining)
+            if unprocessed:
+                time.sleep(min(2.0, (0.1 * (2**attempt)) + random.uniform(0.0, 0.08)))
+            attempt += 1
+        if unprocessed:
+            raise RuntimeError(f"Unprocessed DynamoDB delete items remained for {table_name}.")
+
+    return deleted_count
+
+
+def delete_user_s3_prefix_all_versions(
+    s3_client: Any,
+    bucket: str,
+    prefix: str,
+) -> int:
+    """
+    Delete all objects AND object versions/delete-markers under `prefix` in batches of 1000.
+    Returns count of deleted keys/versions.
+    """
+    deleted = 0
+    # 1. List and delete all object versions / delete markers (handles suspended versioning too)
+    try:
+        paginator = s3_client.get_paginator("list_object_versions")
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+            batch: list[dict[str, Any]] = []
+            for v in page.get("Versions", []):
+                entry: dict[str, Any] = {"Key": v["Key"]}
+                if v.get("VersionId") is not None:
+                    entry["VersionId"] = v["VersionId"]
+                batch.append(entry)
+            for dm in page.get("DeleteMarkers", []):
+                entry = {"Key": dm["Key"]}
+                if dm.get("VersionId") is not None:
+                    entry["VersionId"] = dm["VersionId"]
+                batch.append(entry)
+            for i in range(0, len(batch), 1000):
+                chunk = batch[i : i + 1000]
+                if chunk:
+                    s3_client.delete_objects(Bucket=bucket, Delete={"Objects": chunk, "Quiet": True})
+                    deleted += len(chunk)
+    except ClientError:
+        pass
+
+    # 2. Fallback/verify via list_objects_v2 in case any unversioned/current keys remain
+    paginator2 = s3_client.get_paginator("list_objects_v2")
+    for page in paginator2.paginate(Bucket=bucket, Prefix=prefix):
+        objs = [{"Key": o["Key"]} for o in page.get("Contents", []) if o.get("Key")]
+        for i in range(0, len(objs), 1000):
+            chunk = objs[i : i + 1000]
+            if chunk:
+                s3_client.delete_objects(Bucket=bucket, Delete={"Objects": chunk, "Quiet": True})
+                deleted += len(chunk)
+
+    return deleted

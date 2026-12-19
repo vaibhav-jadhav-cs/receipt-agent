@@ -28,6 +28,7 @@ from utils import (
     extract_user_email,
     extract_user_id,
     get_logger,
+    guard_not_deleting,
     json_response,
     parse_json_body,
     utc_now_iso,
@@ -145,6 +146,9 @@ def lambda_handler(
 
     http_ctx = (event.get("requestContext") or {}).get("http") or {}
     http_method = (http_ctx.get("method") or event.get("httpMethod") or "").upper()
+    blocked = guard_not_deleting(user_id, method=http_method)
+    if blocked:
+        return blocked
     path = (event.get("rawPath") or http_ctx.get("path") or event.get("path") or "").rstrip("/")
 
     if http_method == "POST" and path == "/me/prefs/test-email":

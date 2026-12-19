@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -141,3 +142,33 @@ def error_response(
     if retryable is not None:
         err_obj["retryable"] = bool(retryable)
     return json_response(status_code, {"error": err_obj})
+
+
+def is_account_deleting(user_id: str) -> bool:
+    """Return True when `user_id` has an active deletionInProgress lock in UserPrefs."""
+    table_name = os.environ.get("USER_PREFS_TABLE", "").strip()
+    if not table_name or not user_id:
+        return False
+    from db import is_user_deletion_in_progress
+
+    return is_user_deletion_in_progress(table_name, user_id)
+
+
+def guard_not_deleting(
+    user_id: str,
+    *,
+    method: str | None = None,
+) -> dict[str, Any] | None:
+    """
+    Shared request wrapper rejecting write operations with HTTP 423 ACCOUNT_DELETING
+    while account deletion is in progress. If `method` is provided, only POST/PUT/PATCH/DELETE are checked.
+    """
+    if method is not None and method.strip().upper() in ("GET", "HEAD", "OPTIONS"):
+        return None
+    if is_account_deleting(user_id):
+        return error_response(
+            423,
+            "ACCOUNT_DELETING",
+            "Account deletion is in progress. Write operations are disabled.",
+        )
+    return None

@@ -36,6 +36,7 @@ from utils import (
     extract_request_id,
     extract_user_id,
     get_logger,
+    guard_not_deleting,
     json_response,
     parse_json_body,
     utc_now_iso,
@@ -332,6 +333,9 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         or event.get("httpMethod")
         or ""
     ).upper()
+    blocked = guard_not_deleting(user_id, method=http_method)
+    if blocked:
+        return blocked
     raw_path = event.get("rawPath") or event.get("path") or ""
     path_params = event.get("pathParameters") or {}
     warranty_id = unquote(str(path_params.get("id") or "").strip())

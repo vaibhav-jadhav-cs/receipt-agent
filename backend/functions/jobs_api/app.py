@@ -16,6 +16,7 @@ from config import (
     DEFAULT_JOB_TTL_DAYS,
     EXPORT_PRESIGN_EXPIRY_SECONDS,
     EXPORTS_PREFIX,
+    get_data_exports_per_user_per_day,
     get_export_jobs_table_name,
     get_export_max_receipts,
     get_expenses_table_name,
@@ -23,13 +24,16 @@ from config import (
     get_packs_per_user_per_day,
     get_receipts_bucket,
     get_usage_counters_table_name,
+    get_user_prefs_table_name,
 )
 from db import (
     create_export_job,
     find_active_job_for_user,
     get_export_job,
+    increment_daily_data_export_counter,
     increment_daily_pack_counter,
     query_expenses_by_date_range,
+    set_user_deletion_in_progress,
 )
 from export_workbook import filter_for_export_status
 from pack_builder import parse_accountant_pack_params
@@ -38,6 +42,7 @@ from utils import (
     extract_request_id,
     extract_user_id,
     get_logger,
+    guard_not_deleting,
     json_response,
     parse_json_body,
     utc_now_iso,
@@ -229,8 +234,164 @@ def _handle_get_job(
     return json_response(200, {"job": job})
 
 
+def _handle_start_data_export(user_id: str, request_id: str | None) -> dict[str, Any]:
+    blocked = guard_not_deleting(user_id)
+    if blocked:
+        return blocked
+
+    jobs_table = get_export_jobs_table_name()
+    active = find_active_job_for_user(
+        jobs_table,
+        user_id,
+        "DATA_EXPORT",
+        timeout_seconds=DEFAULT_JOB_TIMEOUT_SECONDS,
+    )
+    if active:
+        return json_response(
+            409,
+            {
+                "error": {
+                    "code": "JOB_ALREADY_RUNNING",
+                    "message": "A personal data export job is already queued or running.",
+                    "jobId": active.get("jobId"),
+                }
+            },
+        )
+
+    utc_now = datetime.now(timezone.utc)
+    ttl_counter = int((utc_now + timedelta(days=7)).timestamp())
+    max_exports = get_data_exports_per_user_per_day()
+    allowed = increment_daily_data_export_counter(
+        get_usage_counters_table_name(),
+        user_id,
+        utc_now.strftime("%Y-%m-%d"),
+        max_per_day=max_exports,
+        ttl_epoch=ttl_counter,
+    )
+    if not allowed:
+        return error_response(
+            429,
+            "DATA_EXPORT_LIMIT_REACHED",
+            f"Daily personal data export limit ({max_exports}/day) reached. Try again tomorrow.",
+        )
+
+    job_id = str(uuid.uuid4())
+    now_iso = utc_now_iso()
+    ttl_epoch = int((utc_now + timedelta(days=DEFAULT_JOB_TTL_DAYS)).timestamp())
+    created = create_export_job(
+        jobs_table,
+        {
+            "userId": user_id,
+            "jobId": job_id,
+            "type": "DATA_EXPORT",
+            "params": {},
+            "status": "QUEUED",
+            "progress": 0,
+            "step": "Queued personal data export",
+            "createdAt": now_iso,
+            "updatedAt": now_iso,
+            "ttl": ttl_epoch,
+        },
+    )
+    _get_lambda_client().invoke(
+        FunctionName=get_jobs_worker_function_name(),
+        InvocationType="Event",
+        Payload=json.dumps({"userId": user_id, "jobId": job_id, "type": "DATA_EXPORT"}).encode("utf-8"),
+    )
+    logger.info(
+        "Queued personal data export job",
+        extra={"requestId": request_id, "userId": user_id, "jobId": job_id},
+    )
+    return json_response(202, {"job": created})
+
+
+def _handle_start_data_delete(
+    user_id: str,
+    event: dict[str, Any],
+    request_id: str | None,
+) -> dict[str, Any]:
+    try:
+        payload = parse_json_body(event)
+    except ValueError as exc:
+        return error_response(400, "INVALID_JSON", str(exc))
+
+    if payload.get("confirm") != "DELETE MY DATA":
+        return error_response(
+            400,
+            "INVALID_CONFIRMATION",
+            "Confirmation phrase must match 'DELETE MY DATA' exactly.",
+        )
+
+    delete_account = bool(payload.get("deleteAccount", False))
+    jobs_table = get_export_jobs_table_name()
+    active = find_active_job_for_user(
+        jobs_table,
+        user_id,
+        "DATA_DELETE",
+        timeout_seconds=DEFAULT_JOB_TIMEOUT_SECONDS,
+    )
+    if active:
+        return json_response(
+            409,
+            {
+                "error": {
+                    "code": "JOB_ALREADY_RUNNING",
+                    "message": "An account data deletion job is already in progress.",
+                    "jobId": active.get("jobId"),
+                }
+            },
+        )
+
+    job_id = str(uuid.uuid4())
+    now_iso = utc_now_iso()
+    utc_now = datetime.now(timezone.utc)
+    ttl_epoch = int((utc_now + timedelta(days=DEFAULT_JOB_TTL_DAYS)).timestamp())
+
+    # Lock all write endpoints & pipeline writes immediately before starting deletion
+    set_user_deletion_in_progress(
+        get_user_prefs_table_name(),
+        user_id,
+        in_progress=True,
+        now_iso=now_iso,
+        job_id=job_id,
+    )
+
+    created = create_export_job(
+        jobs_table,
+        {
+            "userId": user_id,
+            "jobId": job_id,
+            "type": "DATA_DELETE",
+            "params": {"deleteAccount": delete_account},
+            "status": "QUEUED",
+            "progress": 0,
+            "step": "Queued data deletion (write lock enabled)",
+            "completedTables": [],
+            "tableCounts": {},
+            "createdAt": now_iso,
+            "updatedAt": now_iso,
+            "ttl": ttl_epoch,
+        },
+    )
+    _get_lambda_client().invoke(
+        FunctionName=get_jobs_worker_function_name(),
+        InvocationType="Event",
+        Payload=json.dumps({"userId": user_id, "jobId": job_id, "type": "DATA_DELETE"}).encode("utf-8"),
+    )
+    logger.info(
+        "Queued account data deletion job",
+        extra={
+            "requestId": request_id,
+            "userId": user_id,
+            "jobId": job_id,
+            "deleteAccount": delete_account,
+        },
+    )
+    return json_response(202, {"job": created})
+
+
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    """Route POST /exports/accountant-pack and GET /jobs/{jobId}."""
+    """Route POST /exports/accountant-pack, GET /jobs/{jobId}, GET /me/data-export, and DELETE /me/data."""
     request_id = extract_request_id(event)
     user_id = extract_user_id(event)
     if not user_id:
@@ -243,11 +404,19 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     ).upper()
     raw_path = event.get("rawPath") or event.get("path") or ""
     path_params = event.get("pathParameters") or {}
+    norm_path = raw_path.rstrip("/")
 
-    if method == "POST" and raw_path.rstrip("/").endswith("/exports/accountant-pack"):
+    if method == "POST" and norm_path.endswith("/exports/accountant-pack"):
+        blocked = guard_not_deleting(user_id)
+        if blocked:
+            return blocked
         return _handle_create_accountant_pack(user_id, event, request_id)
+    if method == "GET" and norm_path.endswith("/me/data-export"):
+        return _handle_start_data_export(user_id, request_id)
+    if method == "DELETE" and norm_path.endswith("/me/data"):
+        return _handle_start_data_delete(user_id, event, request_id)
     if method == "GET" and "/jobs/" in raw_path:
-        job_id = path_params.get("jobId") or path_params.get("id") or raw_path.rstrip("/").rsplit("/", 1)[-1]
+        job_id = path_params.get("jobId") or path_params.get("id") or norm_path.rsplit("/", 1)[-1]
         return _handle_get_job(user_id, str(job_id), request_id)
 
     return error_response(405, "METHOD_NOT_ALLOWED", "Unsupported method or route.")

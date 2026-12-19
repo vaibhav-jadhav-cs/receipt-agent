@@ -715,3 +715,18 @@ def get_subscription_cancel_grace_days() -> int:
         return max(0, int(raw))
     except ValueError:
         return DEFAULT_SUBSCRIPTION_CANCEL_GRACE_DAYS
+
+
+def get_cognito_user_pool_id() -> str:
+    return os.environ.get("COGNITO_USER_POOL_ID", "").strip()
+
+
+def get_account_deletion_wait_seconds() -> int:
+    raw = os.environ.get(
+        "ACCOUNT_DELETION_WAIT_SECONDS",
+        str(ACCOUNT_DELETION_VERIFICATION_WAIT_SECONDS),
+    ).strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return ACCOUNT_DELETION_VERIFICATION_WAIT_SECONDS
