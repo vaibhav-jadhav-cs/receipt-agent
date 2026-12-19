@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -13,8 +15,31 @@ from typing import Any
 from config import get_log_level
 
 _STANDARD_RECORD_ATTRS = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys())
-_SECRET_QUERY_RE = re.compile(r"([?&](?:key|api_key)=)[^&\s'\"]+", re.IGNORECASE)
+_SECRET_QUERY_RE = re.compile(r"([?&](?:key|api_key|x-amz-signature|x-amz-security-token)=)[^&\s'\"]+", re.IGNORECASE)
 _GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{20,}")
+_SENSITIVE_EXTRA_KEYS = frozenset(
+    {
+        "vendorname",
+        "notes",
+        "transcript",
+        "tags",
+        "email",
+        "lineitems",
+        "rawtext",
+        "itemname",
+        "itemdescription",
+        "displayname",
+        "body",
+        "event",
+        "message",
+        "answer",
+        "receipttext",
+        "prompt",
+        "response",
+        "filename",
+        "s3key",
+    }
+)
 
 
 def redact_sensitive_text(text: Any) -> str:
@@ -22,6 +47,18 @@ def redact_sensitive_text(text: Any) -> str:
     raw = str(text or "")
     redacted = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", raw)
     return _GOOGLE_KEY_RE.sub("[REDACTED]", redacted)
+
+
+def _scrub_extra(extra: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip sensitive PII/content fields and redact strings before structured logging."""
+    cleaned: dict[str, Any] = {}
+    if not extra:
+        return cleaned
+    for key, value in extra.items():
+        if key.startswith("_") or key.lower() in _SENSITIVE_EXTRA_KEYS:
+            continue
+        cleaned[key] = redact_sensitive_text(value) if isinstance(value, str) else value
+    return cleaned
 
 
 class JsonFormatter(logging.Formatter):
@@ -34,12 +71,27 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": redact_sensitive_text(record.getMessage()),
         }
-        for key, value in record.__dict__.items():
-            if key not in _STANDARD_RECORD_ATTRS and not key.startswith("_"):
-                payload[key] = redact_sensitive_text(value) if isinstance(value, str) else value
+        raw_extra = {
+            key: value
+            for key, value in record.__dict__.items()
+            if key not in _STANDARD_RECORD_ATTRS and not key.startswith("_")
+        }
+        payload.update(_scrub_extra(raw_extra))
         if record.exc_info:
             payload["exception"] = redact_sensitive_text(self.formatException(record.exc_info))
         return json.dumps(payload, default=str)
+
+
+def safe_log(
+    logger: logging.Logger,
+    level: int | str,
+    message: str,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Log a message with sensitive PII/receipt fields stripped cleanly."""
+    lvl = getattr(logging, level.upper(), logging.INFO) if isinstance(level, str) else int(level)
+    logger.log(lvl, redact_sensitive_text(message), extra=_scrub_extra(extra))
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -171,4 +223,49 @@ def guard_not_deleting(
             "ACCOUNT_DELETING",
             "Account deletion is in progress. Write operations are disabled.",
         )
+    return None
+
+
+def _cursor_hmac_key() -> bytes:
+    """Derive a stateless server-side HMAC key for user-bound pagination cursors."""
+    salt = (
+        os.environ.get("CURSOR_SIGNING_KEY")
+        or os.environ.get("EXPENSES_TABLE")
+        or os.environ.get("PRICE_ITEMS_TABLE")
+        or "receipt-agent-cursor-v1"
+    )
+    return f"receipt-agent-cursor::{salt}".encode("utf-8")
+
+
+def encode_user_cursor(payload: dict[str, Any], user_id: str) -> str:
+    """Encode an opaque, HMAC-verified pagination cursor bound strictly to `user_id`."""
+    body = dict(payload)
+    body["uid"] = user_id
+    canonical = json.dumps(body, separators=(",", ":"), sort_keys=True)
+    sig = hmac.new(_cursor_hmac_key(), canonical.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    envelope = json.dumps({"p": canonical, "s": sig}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(envelope.encode("utf-8")).decode("ascii")
+
+
+def decode_user_cursor(raw_cursor: str, expected_user_id: str) -> dict[str, Any]:
+    """Decode and verify HMAC signature and ownership of a pagination cursor, raising ValueError on mismatch."""
+    if not raw_cursor or not isinstance(raw_cursor, str):
+        raise ValueError("Invalid pagination cursor.")
+    try:
+        envelope = json.loads(base64.urlsafe_b64decode(raw_cursor.encode("ascii")).decode("utf-8"))
+        canonical = envelope.get("p")
+        sig = envelope.get("s")
+        if not isinstance(canonical, str) or not isinstance(sig, str):
+            raise ValueError("Malformed cursor envelope.")
+        expected_sig = hmac.new(_cursor_hmac_key(), canonical.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+        if not hmac.compare_digest(sig, expected_sig):
+            raise ValueError("Invalid cursor signature.")
+        body = json.loads(canonical)
+        if not isinstance(body, dict) or body.get("uid") != expected_user_id:
+            raise ValueError("Cursor does not belong to authenticated user.")
+        return body
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor.") from exc
     return None

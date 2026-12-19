@@ -374,5 +374,29 @@ Add `--apply` only after inspecting the dry-run summary. USER-edited fields are 
 - **Browser Voice Input:** Chat reuses `voiceEdit.js` speech recognition (`en-IN` / `hi-IN`) into an editable message box prior to sending, with the same browser audio privacy notice.
 - **Added SAM parameters (Features 8 & 9):** `PreprocessMode` (`"off"`), `MaxUploadsPerUserPerDay` (`200`), `PresignRatePerMinute` (`30`), `DraftTtlHours` (`24`).
 
+---
+
+## Feature 10: Accountant Pack, Subscriptions, Privacy & Security Hardening
+
+### 1. Accountant Pack (`POST /exports/accountant-pack`, `GET /jobs/{jobId}`)
+- Asynchronous `/tmp`-streamed ZIP export (max `ExportMaxReceipts=300`, max `ExportMaxZipMB=200`, daily cap `PacksPerUserPerDay=5`) uploaded via S3 multipart upload under `exports/{userId}/jobs/{jobId}/` (2-day lifecycle expiry, 15-minute presigned download URL).
+- Package contents: `README.txt` (with accounting disclaimer), `GST_register.xlsx` (shared Feature 1 workbook generator), `Summary.pdf` (`reportlab`), `index.csv` (formula-injection safe), original `uploads/` receipts (`CN_` prefix for credit notes), and `missing_files.txt`.
+- Deterministic filename sanitiser (`filename_sanitize.py`) prevents `..` traversal, strips invalid/reserved Windows names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`), deduplicates collisions, and caps segment length at 120 characters.
+
+### 2. Subscription Manager (`/subscriptions*`)
+- Deterministic recurrence detector (`subscriptions.py`) identifying `WEEKLY` (~7d), `MONTHLY` (calendar month / 25-35d incl. month-end 28-31), `QUARTERLY` (~90d), and `YEARLY` (~365d) vendors using median amounts (`Decimal`).
+- Supports manual add (`POST /subscriptions`), pause/cancel/ignore/reactivate (`PATCH /subscriptions/{id}`), delete (`DELETE /subscriptions/{id}`), and alerts for charges past `SubscriptionCancelGraceDays` (`SUBSCRIPTION_STILL_CHARGING`) or `>= 10%` price changes (`SUBSCRIPTION_PRICE_CHANGE`).
+
+### 3. Privacy: Download & Delete My Data (`GET /me/data-export`, `DELETE /me/data`)
+- Central per-user table registry (`backend/layers/common/python/user_data_registry.py`) covers all 17 `userId` DynamoDB tables and 4 S3 prefixes (`uploads/`, `processed/`, `vault/`, `exports/`).
+- `GET /me/data-export` exports every user-owned table (clean JSON with `Decimal` as strings) and original receipt files into a ZIP archive (`DataExportsPerUserPerDay=2`).
+- `DELETE /me/data` requires exact confirmation `"DELETE MY DATA"`, sets an immediate `deletionInProgress` write lock (`423 ACCOUNT_DELETING` across all write APIs and pipeline writers), removes all 17 tables and S3 object versions/delete markers in two 90s-separated verification passes, and optionally executes Cognito global sign-out + user deletion.
+
+### 4. Security Hardening & Compliance
+- **Auth & CORS:** Explicit `AllowedOrigins` parameter (no wildcard `*`), Cognito JWT Authorizer enforced across all routes (`backend/config/public_routes.json`), Cognito token lifetimes (`AccessToken=60m`, `IdToken=60m`, `RefreshToken=30d`), optional `MfaMode` (`OFF` | `OPTIONAL`), and API Gateway route throttling (`ApiThrottleRate=50`, `ApiThrottleBurst=100`, tighter limits on AI/export/delete routes).
+- **Storage & Data Safety:** S3 `BucketOwnerEnforced` + `DenyInsecureTransport` bucket policy (`ReceiptsBucketPolicy`), HMAC-SHA256 user-bound pagination cursors (`400` on cross-user/tampered cursor), `safe_log` PII scrubbing, and optional DynamoDB `DeletionProtection` (`false` dev / `true` prod).
+- **Verification Tooling & Docs:** See [docs/security.md](docs/security.md) (threat model) and [docs/iam-audit.md](docs/iam-audit.md) (133 IAM statements audited via `scripts/iam_audit.py`), plus `scripts/secret_scan.py`, pinned `==` requirements, and `.github/dependabot.yml`.
+
+
 
 

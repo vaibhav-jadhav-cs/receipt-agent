@@ -288,19 +288,20 @@ def query_user_expenses_paginated(
 
     offset = 0
     if next_token:
-        try:
-            decoded = json.loads(base64.urlsafe_b64decode(next_token.encode("ascii")).decode("utf-8"))
-            if isinstance(decoded, dict) and isinstance(decoded.get("offset"), int):
-                offset = max(0, decoded["offset"])
-        except (ValueError, TypeError):
-            offset = 0
+        from utils import decode_user_cursor
+
+        decoded = decode_user_cursor(next_token, user_id)
+        if not isinstance(decoded.get("offset"), int) or decoded["offset"] < 0:
+            raise ValueError("Invalid pagination cursor.")
+        offset = decoded["offset"]
 
     page_items = filtered[offset : offset + limit]
     new_offset = offset + len(page_items)
     out_token: str | None = None
     if new_offset < len(filtered):
-        raw_cursor = json.dumps({"offset": new_offset}).encode("utf-8")
-        out_token = base64.urlsafe_b64encode(raw_cursor).decode("ascii")
+        from utils import encode_user_cursor
+
+        out_token = encode_user_cursor({"offset": new_offset}, user_id)
 
     return {
         "expenses": page_items,

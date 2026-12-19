@@ -23,6 +23,8 @@ from db import (
 )
 from price_sync import recompute_price_item_summary
 from utils import (
+    decode_user_cursor,
+    encode_user_cursor,
     error_response,
     extract_request_id,
     extract_user_id,
@@ -40,21 +42,21 @@ _MAX_LIMIT = 100
 _DEFAULT_LIMIT = 25
 
 
-def _encode_cursor(offset: int) -> str:
-    return base64.urlsafe_b64encode(json.dumps({"offset": offset}).encode("utf-8")).decode("ascii")
+def _encode_cursor(offset: int, user_id: str) -> str:
+    return encode_user_cursor({"offset": offset}, user_id)
 
 
-def _decode_cursor(raw: str | None) -> int:
+def _decode_cursor(raw: str | None, user_id: str) -> int:
     if not raw:
         return 0
+    data = decode_user_cursor(raw, user_id)
     try:
-        data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
         off = int(data.get("offset", 0))
-        if off < 0:
-            raise ValueError("negative")
-        return off
-    except Exception as exc:
+    except (TypeError, ValueError) as exc:
         raise ValueError("Invalid cursor parameter.") from exc
+    if off < 0:
+        raise ValueError("Invalid cursor parameter.")
+    return off
 
 
 def _compute_item_change_stats(observations: list[dict[str, Any]]) -> dict[str, Any]:
@@ -112,7 +114,7 @@ def _handle_list_price_items(
         return error_response(400, "INVALID_LIMIT", "limit must be an integer.")
 
     try:
-        offset = _decode_cursor(params.get("cursor"))
+        offset = _decode_cursor(params.get("cursor"), user_id)
     except ValueError as exc:
         return error_response(400, "INVALID_CURSOR", str(exc))
 
@@ -138,7 +140,7 @@ def _handle_list_price_items(
     )
 
     page = filtered[offset : offset + limit]
-    next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(filtered) else None
+    next_cursor = _encode_cursor(offset + limit, user_id) if (offset + limit) < len(filtered) else None
 
     enriched_page: list[dict[str, Any]] = []
     for it in page:

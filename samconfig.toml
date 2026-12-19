@@ -19,4 +19,4 @@ profile = "receipt-dev"
 confirm_changeset = true
 capabilities = "CAPABILITY_NAMED_IAM"
 resolve_s3 = true
-parameter_overrides = "Environment=\"dev\" FrontendOrigin=\"http://localhost:5173\""
+parameter_overrides = "Environment=\"dev\" AllowedOrigins=\"http://localhost:5173\""

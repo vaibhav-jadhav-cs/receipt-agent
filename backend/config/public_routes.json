@@ -1,0 +1,4 @@
+{
+  "description": "Explicitly documented unauthenticated HTTP API routes (must stay empty unless intentionally public and reviewed).",
+  "publicRoutes": []
+}

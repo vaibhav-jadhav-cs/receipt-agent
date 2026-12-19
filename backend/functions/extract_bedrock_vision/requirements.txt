@@ -1,2 +1,2 @@
 # boto3 and botocore are provided by the AWS Lambda Python 3.12 runtime.
-pillow>=10.0.0
+pillow==13.0.0

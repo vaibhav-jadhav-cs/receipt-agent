@@ -29,6 +29,8 @@ from db import (
 from models import ValidationError
 from organise import matches_search_query, normalize_tag
 from utils import (
+    decode_user_cursor,
+    encode_user_cursor,
     error_response,
     extract_request_id,
     extract_user_id,
@@ -75,24 +77,19 @@ def _extract_multi_param(event: dict[str, Any], name: str) -> list[str]:
     return []
 
 
-def _encode_cursor(created_at: str, expense_id: str) -> str:
-    payload = json.dumps({"createdAt": created_at, "expenseId": expense_id}, separators=(",", ":"))
-    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+def _encode_cursor(created_at: str, expense_id: str, user_id: str) -> str:
+    return encode_user_cursor({"createdAt": created_at, "expenseId": expense_id}, user_id)
 
 
-def _decode_cursor(raw_cursor: str) -> tuple[str, str]:
-    try:
-        decoded = json.loads(base64.urlsafe_b64decode(raw_cursor.encode("ascii")).decode("utf-8"))
-        if (
-            not isinstance(decoded, dict)
-            or not isinstance(decoded.get("createdAt"), str)
-            or not isinstance(decoded.get("expenseId"), str)
-            or not decoded["expenseId"]
-        ):
-            raise ValueError("Invalid cursor shape")
-        return decoded["createdAt"], decoded["expenseId"]
-    except Exception as exc:
-        raise ValueError("cursor is invalid.") from exc
+def _decode_cursor(raw_cursor: str, user_id: str) -> tuple[str, str]:
+    decoded = decode_user_cursor(raw_cursor, user_id)
+    if (
+        not isinstance(decoded.get("createdAt"), str)
+        or not isinstance(decoded.get("expenseId"), str)
+        or not decoded["expenseId"]
+    ):
+        raise ValueError("cursor is invalid.")
+    return decoded["createdAt"], decoded["expenseId"]
 
 
 def _parse_bool_filter(raw: Any, param_name: str) -> bool | None:
@@ -225,7 +222,7 @@ def _handle_list_expenses(
                 return error_response(400, "INVALID_LIMIT", "limit must be an integer between 1 and 100.")
 
         raw_cursor = (params.get("cursor") or params.get("nextToken") or "").strip() or None
-        cursor_key = _decode_cursor(raw_cursor) if raw_cursor else None
+        cursor_key = _decode_cursor(raw_cursor, user_id) if raw_cursor else None
     except ValidationError as exc:
         return error_response(400, exc.code, exc.message)
     except ValueError as exc:
@@ -360,7 +357,7 @@ def _handle_list_expenses(
     out_cursor: str | None = None
     if len(after_cursor) > limit and page_items:
         last = page_items[-1]
-        out_cursor = _encode_cursor(str(last.get("createdAt") or ""), str(last.get("expenseId") or ""))
+        out_cursor = _encode_cursor(str(last.get("createdAt") or ""), str(last.get("expenseId") or ""), user_id)
 
     logger.info(
         "Listed/searched expenses",

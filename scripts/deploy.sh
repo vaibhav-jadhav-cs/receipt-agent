@@ -4,7 +4,7 @@ set -euo pipefail
 PROFILE="${AWS_PROFILE:-receipt-dev}"
 REGION="${AWS_REGION:-us-east-1}"
 STACK_NAME="${STACK_NAME:-receipt-agent-dev}"
-FRONTEND_ORIGIN="${FRONTEND_ORIGIN:-http://localhost:5173}"
+ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-http://localhost:5173}"
 
 echo "Validating SAM template..."
 sam validate --lint
@@ -19,7 +19,7 @@ sam deploy \
   --profile "${PROFILE}" \
   --capabilities CAPABILITY_NAMED_IAM \
   --resolve-s3 \
-  --parameter-overrides "Environment=dev" "FrontendOrigin=${FRONTEND_ORIGIN}"
+  --parameter-overrides "Environment=dev" "AllowedOrigins=${ALLOWED_ORIGINS}"
 
 echo ""
 echo "Stack outputs:"

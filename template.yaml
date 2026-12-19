@@ -14,10 +14,38 @@ Parameters:
       - prod
     Description: Deployment environment name.
 
-  FrontendOrigin:
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173"
+    Description: Comma-separated explicit CORS allowed origins (no wildcard '*' permitted).
+
+  ApiThrottleRate:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: Default steady-state HTTP API route throttle rate limit (requests/second).
+
+  ApiThrottleBurst:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    Description: Default HTTP API route throttle burst limit (concurrent requests).
+
+  MfaMode:
     Type: String
-    Default: http://localhost:5173
-    Description: Allowed CORS origin for the frontend application.
+    Default: "OFF"
+    AllowedValues:
+      - "OFF"
+      - "OPTIONAL"
+    Description: Cognito User Pool MFA enforcement ('OFF' for dev convenience, 'OPTIONAL' recommended for prod).
+
+  DeletionProtection:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable DynamoDB deletion protection across user data tables (set 'true' in production).
 
   BedrockModelId:
     Type: String
@@ -260,6 +288,8 @@ Parameters:
 Conditions:
   HasGeminiKmsKey: !Not [!Equals [!Ref GeminiApiKeyKmsKeyArn, ""]]
   HasSenderEmail: !Not [!Equals [!Ref SenderEmail, ""]]
+  EnableDeletionProtection: !Equals [!Ref DeletionProtection, "true"]
+  EnableOptionalMfa: !Equals [!Ref MfaMode, "OPTIONAL"]
 
 Globals:
   Function:
@@ -286,6 +316,9 @@ Resources:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Sub "receipt-agent-${Environment}-receipts-${AWS::AccountId}-${AWS::Region}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -299,13 +332,12 @@ Resources:
         Status: Suspended
       CorsConfiguration:
         CorsRules:
-          - AllowedOrigins:
-              - !Ref FrontendOrigin
+          - AllowedOrigins: !Ref AllowedOrigins
             AllowedMethods:
               - PUT
               - GET
             AllowedHeaders:
-              - "*"
+              - Content-Type
             ExposedHeaders:
               - ETag
             MaxAge: 3000
@@ -326,7 +358,25 @@ Resources:
                 Value: "true"
             ExpirationInDays: 2
           # Note: vault/ warranty proof copies intentionally have no lifecycle expiration;
-          # archival retention and cleanup will be managed by the account-deletion feature later.
+          # archival retention and cleanup is managed by DELETE /me/data (Privacy deletion).
+
+  ReceiptsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReceiptsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ReceiptsBucket.Arn
+              - !Sub "${ReceiptsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
 
   # ---------------------------------------------------------------------------
   # Storage: DynamoDB Tables (on-demand + PITR)
@@ -336,6 +386,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-receipts"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -354,6 +405,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-expenses"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -420,6 +472,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-categories"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -440,6 +493,7 @@ Resources:
       # suffixed -v2 so CloudFormation performs replacement without TableName collision.
       TableName: !Sub "receipt-agent-${Environment}-corrections-v2"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -458,6 +512,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-usage-counters"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       TimeToLiveSpecification:
         AttributeName: expiresAt
         Enabled: true
@@ -477,6 +532,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-chat-sessions"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       TimeToLiveSpecification:
@@ -498,6 +554,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-insights"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -516,6 +573,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-budgets"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -534,6 +592,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-user-prefs"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -548,6 +607,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-warranty-items"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -581,6 +641,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-price-items"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -599,6 +660,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-price-observations"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -628,6 +690,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-monthly-summaries"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -646,6 +709,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-receipt-hashes"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -664,6 +728,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-expense-drafts"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       TimeToLiveSpecification:
@@ -685,6 +750,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-export-jobs"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       TimeToLiveSpecification:
@@ -706,6 +772,7 @@ Resources:
     Properties:
       TableName: !Sub "receipt-agent-${Environment}-subscriptions"
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
@@ -742,6 +809,11 @@ Resources:
           RequireUppercase: true
           RequireNumbers: true
           RequireSymbols: false
+      MfaConfiguration: !Ref MfaMode
+      EnabledMfas: !If
+        - EnableOptionalMfa
+        - - SOFTWARE_TOKEN_MFA
+        - !Ref "AWS::NoValue"
       AccountRecoverySetting:
         RecoveryMechanisms:
           - Name: verified_email
@@ -758,17 +830,48 @@ Resources:
         - ALLOW_REFRESH_TOKEN_AUTH
         - ALLOW_USER_PASSWORD_AUTH
       PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
 
   # ---------------------------------------------------------------------------
-  # API Gateway HTTP API with Cognito JWT Authorizer
+  # API Gateway HTTP API with Cognito JWT Authorizer & Throttling
   # ---------------------------------------------------------------------------
   ReceiptApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       StageName: $default
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ApiThrottleRate
+        ThrottlingBurstLimit: !Ref ApiThrottleBurst
+      RouteSettings:
+        "POST /chat":
+          ThrottlingRateLimit: 10
+          ThrottlingBurstLimit: 20
+        "POST /expenses/{expenseId}/voice-edit":
+          ThrottlingRateLimit: 15
+          ThrottlingBurstLimit: 30
+        "POST /receipts/presign":
+          ThrottlingRateLimit: 15
+          ThrottlingBurstLimit: 30
+        "GET /exports":
+          ThrottlingRateLimit: 10
+          ThrottlingBurstLimit: 20
+        "POST /exports/accountant-pack":
+          ThrottlingRateLimit: 5
+          ThrottlingBurstLimit: 10
+        "GET /me/data-export":
+          ThrottlingRateLimit: 5
+          ThrottlingBurstLimit: 10
+        "DELETE /me/data":
+          ThrottlingRateLimit: 2
+          ThrottlingBurstLimit: 5
       CorsConfiguration:
-        AllowOrigins:
-          - !Ref FrontendOrigin
+        AllowOrigins: !Ref AllowedOrigins
         AllowMethods:
           - GET
           - POST
