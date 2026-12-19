@@ -2469,3 +2469,83 @@ progress {
     opacity: 1;
   }
 }
+
+
+/* --------------------------------------------------------------------------
+   Stage 4: Skeleton Shimmer, Page Transitions, Empty States & 390px Mobile Pass
+   -------------------------------------------------------------------------- */
+.page-transition {
+  animation: page-enter 0.15s ease-out;
+}
+
+@keyframes page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.empty-state-illustration {
+  display: block;
+  margin: 0 auto var(--sp-3);
+}
+
+.skeleton-block {
+  background: linear-gradient(
+    90deg,
+    var(--surface-subtle) 25%,
+    var(--border) 50%,
+    var(--surface-subtle) 75%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .topbar-icon-btn,
+  .topbar-avatar-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .dashboard-greeting {
+    font-size: 22px;
+  }
+
+  .kpi-value {
+    font-size: 26px;
+  }
+
+  .review-vendor-header,
+  .recent-item {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .recent-item-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .detail-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .review-sticky-actions {
+    bottom: 0;
+    border-radius: var(--radius-sm);
+  }
+}

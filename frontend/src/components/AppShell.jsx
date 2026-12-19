@@ -366,7 +366,9 @@ export default function AppShell({
           </header>
 
           <main id="main-content" className="container">
-            {children}
+            <div key={activePage} className="page-transition">
+              {children}
+            </div>
           </main>
         </div>
       </div>
