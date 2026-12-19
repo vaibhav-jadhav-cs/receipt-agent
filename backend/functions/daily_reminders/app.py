@@ -11,6 +11,7 @@ from botocore.exceptions import ClientError
 
 from analytics import ist_today
 from config import (
+    get_expenses_table_name,
     get_insights_table_name,
     get_sender_email,
     get_ses_region,
@@ -20,11 +21,14 @@ from config import (
 )
 from db import (
     get_user_prefs,
+    query_expenses_by_date_range,
     query_warranty_items_by_expiry,
     record_warranty_reminder_sent,
+    scan_distinct_expense_users,
     transition_warranty_expired,
     upsert_insight_preserving_dismissed,
 )
+from insights_engine import _detect_overdue_refunds
 from utils import get_logger, utc_now_iso
 
 logger = get_logger(__name__)
@@ -205,9 +209,62 @@ def _process_warranty_reminders(
 
 
 def _process_overdue_refunds(today_ist: date, now_iso: str, *, ses_client: Any | None = None) -> dict[str, int]:
-    """Extension hook filled in Feature 5 for overdue pending refund reminders."""
-    del today_ist, now_iso, ses_client
-    return {"checkedUsers": 0, "overdueInsights": 0, "emailed": 0}
+    """Create weekly REFUND_OVERDUE insights for pending refunds past refundExpectedBy and optionally email."""
+    expenses_table = os.environ.get("EXPENSES_TABLE", "").strip()
+    insights_table = get_insights_table_name()
+    prefs_table = os.environ.get("USER_PREFS_TABLE", "").strip()
+    if not expenses_table:
+        return {"checkedUsers": 0, "overdueInsights": 0, "emailed": 0}
+
+    sender = get_sender_email()
+    ses_region = get_ses_region()
+    users = scan_distinct_expense_users(expenses_table)
+    overdue_insights = 0
+    emailed = 0
+
+    for uid in users:
+        try:
+            expenses = query_expenses_by_date_range(expenses_table, uid, raw=True)
+            overdue_list = _detect_overdue_refunds(expenses, reference_date=today_ist)
+            if not overdue_list:
+                continue
+
+            for ins in overdue_list:
+                upsert_insight_preserving_dismissed(
+                    insights_table,
+                    uid,
+                    ins["insightId"],
+                    insight_type=ins["type"],
+                    severity=ins["severity"],
+                    data=ins["data"],
+                    created_at=now_iso,
+                )
+                overdue_insights += 1
+
+            if sender and prefs_table:
+                prefs = get_user_prefs(prefs_table, uid)
+                if prefs and bool(prefs.get("reminderOptIn", True)) and prefs.get("email"):
+                    summary_lines = [
+                        f"- {ins['data']['vendorName']}: {ins['data']['currency']} {ins['data']['amount']} (expected {ins['data']['expectedBy']})"
+                        for ins in overdue_list[:10]
+                    ]
+                    status = _send_ses_email_safe(
+                        sender=sender,
+                        recipient=str(prefs["email"]),
+                        subject=f"Overdue refund reminder: {len(overdue_list)} pending refund(s)",
+                        body_text="You have overdue pending refunds:\n\n" + "\n".join(summary_lines),
+                        ses_region=ses_region,
+                        ses_client=ses_client,
+                    )
+                    if status == "SENT":
+                        emailed += 1
+        except Exception as exc:
+            logger.warning(
+                "Error checking overdue refunds for user",
+                extra={"userId": uid, "errorType": type(exc).__name__},
+            )
+
+    return {"checkedUsers": len(users), "overdueInsights": overdue_insights, "emailed": emailed}
 
 
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:

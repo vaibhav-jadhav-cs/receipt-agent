@@ -173,6 +173,7 @@ def test_registry_completeness_and_exclusions() -> None:
         "expenseType",
         "clientProject",
         "reimbursable",
+        "paymentMethod",
         "tags",
         "taxableValue",
         "cgst",
@@ -181,6 +182,7 @@ def test_registry_completeness_and_exclusions() -> None:
         "cess",
     }
     assert set(EDITABLE_FIELDS.keys()) == expected_keys
+    assert "refundStatus" not in EDITABLE_FIELDS
     for name, spec in EDITABLE_FIELDS.items():
         assert callable(spec.validator), f"{name} missing validator"
         assert callable(spec.normalizer), f"{name} missing normalizer"

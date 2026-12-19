@@ -18,7 +18,15 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from analytics import _currency_sort_key, fmt_money, ist_now, normalize_currency, to_decimal
+from analytics import (
+    _currency_sort_key,
+    fmt_money,
+    is_credit_document,
+    ist_now,
+    normalize_currency,
+    signed_expense_amount,
+    to_decimal,
+)
 from config import DEFAULT_CURRENCY, EXPORT_DISCLAIMER
 from validation import is_missing_gst_breakup
 
@@ -78,8 +86,22 @@ def _expense_sort_key(exp: dict[str, Any]) -> tuple[tuple[int, str], str, str, s
     )
 
 
+def _signed_dec_or_none(exp: dict[str, Any], field: str) -> Decimal | None:
+    dec = signed_expense_amount(exp, field)
+    if dec is None:
+        return None
+    return dec.quantize(_QUANT_2DP, rounding=ROUND_HALF_UP)
+
+
+def _signed_money_str_or_empty(exp: dict[str, Any], field: str) -> str:
+    dec = signed_expense_amount(exp, field)
+    if dec is None:
+        return ""
+    return fmt_money(dec)
+
+
 def build_expense_flags(exp: dict[str, Any]) -> list[str]:
-    """Collect accountant-relevant flags (issue codes + MISSING_GSTIN + taxableValueDerived)."""
+    """Collect accountant-relevant flags (issue codes + MISSING_GSTIN + taxableValueDerived + documentType)."""
     flags: list[str] = []
     seen: set[str] = set()
 
@@ -87,6 +109,9 @@ def build_expense_flags(exp: dict[str, Any]) -> list[str]:
         if flag and flag not in seen:
             seen.add(flag)
             flags.append(flag)
+
+    if is_credit_document(exp):
+        _add(str(exp.get("documentType") or "CREDIT_NOTE").strip().upper())
 
     gstin = str(exp.get("gstin") or "").strip()
     if not gstin:
@@ -151,13 +176,13 @@ def build_export_preview(
     for exp in items:
         cur = normalize_currency(exp.get("currency"))
         cur_counts[cur] += 1
-        cur_spend[cur] += to_decimal(exp.get("total")) or Decimal("0")
-        cur_tax[cur] += to_decimal(exp.get("tax")) or Decimal("0")
-        cur_taxable[cur] += to_decimal(exp.get("taxableValue")) or Decimal("0")
-        cur_cgst[cur] += to_decimal(exp.get("cgst")) or Decimal("0")
-        cur_sgst[cur] += to_decimal(exp.get("sgst")) or Decimal("0")
-        cur_igst[cur] += to_decimal(exp.get("igst")) or Decimal("0")
-        cur_cess[cur] += to_decimal(exp.get("cess")) or Decimal("0")
+        cur_spend[cur] += signed_expense_amount(exp, "total") or Decimal("0")
+        cur_tax[cur] += signed_expense_amount(exp, "tax") or Decimal("0")
+        cur_taxable[cur] += signed_expense_amount(exp, "taxableValue") or Decimal("0")
+        cur_cgst[cur] += signed_expense_amount(exp, "cgst") or Decimal("0")
+        cur_sgst[cur] += signed_expense_amount(exp, "sgst") or Decimal("0")
+        cur_igst[cur] += signed_expense_amount(exp, "igst") or Decimal("0")
+        cur_cess[cur] += signed_expense_amount(exp, "cess") or Decimal("0")
 
         if is_missing_gst_breakup(exp):
             missing_breakup_count += 1
@@ -229,6 +254,9 @@ def build_csv_bytes(items: list[dict[str, Any]]) -> bytes:
             "Client/Project",
             "Reimbursable",
             "Notes",
+            "Document type",
+            "Payment method",
+            "Refund status",
         ]
     )
 
@@ -243,14 +271,14 @@ def build_csv_bytes(items: list[dict[str, Any]]) -> bytes:
                 sanitize_csv_text(exp.get("invoiceNumber") or ""),
                 sanitize_csv_text(category),
                 sanitize_csv_text(normalize_currency(exp.get("currency"))),
-                _money_str_or_empty(exp.get("taxableValue")),
-                _money_str_or_empty(exp.get("cgst")),
-                _money_str_or_empty(exp.get("sgst")),
-                _money_str_or_empty(exp.get("igst")),
-                _money_str_or_empty(exp.get("cess")),
-                _money_str_or_empty(exp.get("subtotal")),
-                _money_str_or_empty(exp.get("tax")),
-                _money_str_or_empty(exp.get("total")),
+                _signed_money_str_or_empty(exp, "taxableValue"),
+                _signed_money_str_or_empty(exp, "cgst"),
+                _signed_money_str_or_empty(exp, "sgst"),
+                _signed_money_str_or_empty(exp, "igst"),
+                _signed_money_str_or_empty(exp, "cess"),
+                _signed_money_str_or_empty(exp, "subtotal"),
+                _signed_money_str_or_empty(exp, "tax"),
+                _signed_money_str_or_empty(exp, "total"),
                 sanitize_csv_text(exp.get("status") or ""),
                 "true" if exp.get("taxableValueDerived") else "false",
                 sanitize_csv_text(exp.get("taxBreakupSource") or "NONE"),
@@ -260,6 +288,9 @@ def build_csv_bytes(items: list[dict[str, Any]]) -> bytes:
                 sanitize_csv_text(exp.get("clientProject") or ""),
                 "true" if bool(exp.get("reimbursable", False)) else "false",
                 sanitize_csv_text(exp.get("notes") or ""),
+                sanitize_csv_text(str(exp.get("documentType") or "INVOICE")),
+                sanitize_csv_text(str(exp.get("paymentMethod") or "UNKNOWN")),
+                sanitize_csv_text(str(exp.get("refundStatus") or "NONE")),
             ]
         )
 
@@ -382,6 +413,9 @@ def build_xlsx_bytes(
         "Client/Project",
         "Reimbursable",
         "Notes",
+        "Document type",
+        "Payment method",
+        "Refund status",
     ]
     for c_idx, h in enumerate(expense_headers, start=1):
         _write_text_cell(ws_expenses, 1, c_idx, h, bold=True)
@@ -401,9 +435,9 @@ def build_xlsx_bytes(
             _write_text_cell(ws_expenses, row_idx, 4, exp.get("invoiceNumber"))
             _write_text_cell(ws_expenses, row_idx, 5, category)
             _write_text_cell(ws_expenses, row_idx, 6, cur)
-            _write_money_cell(ws_expenses, row_idx, 7, exp.get("subtotal"))
-            _write_money_cell(ws_expenses, row_idx, 8, exp.get("tax"))
-            _write_money_cell(ws_expenses, row_idx, 9, exp.get("total"))
+            _write_money_cell(ws_expenses, row_idx, 7, _signed_dec_or_none(exp, "subtotal"))
+            _write_money_cell(ws_expenses, row_idx, 8, _signed_dec_or_none(exp, "tax"))
+            _write_money_cell(ws_expenses, row_idx, 9, _signed_dec_or_none(exp, "total"))
             _write_text_cell(ws_expenses, row_idx, 10, exp.get("status") or "")
             _write_text_cell(ws_expenses, row_idx, 11, flags)
             _write_text_cell(ws_expenses, row_idx, 12, _expense_type_label(exp))
@@ -411,6 +445,9 @@ def build_xlsx_bytes(
             _write_text_cell(ws_expenses, row_idx, 14, exp.get("clientProject"))
             _write_text_cell(ws_expenses, row_idx, 15, "Yes" if bool(exp.get("reimbursable", False)) else "No")
             _write_text_cell(ws_expenses, row_idx, 16, exp.get("notes"))
+            _write_text_cell(ws_expenses, row_idx, 17, str(exp.get("documentType") or "INVOICE"))
+            _write_text_cell(ws_expenses, row_idx, 18, str(exp.get("paymentMethod") or "UNKNOWN"))
+            _write_text_cell(ws_expenses, row_idx, 19, str(exp.get("refundStatus") or "NONE"))
             row_idx += 1
         end_r = row_idx - 1
         exp_currency_ranges[cur] = (start_r, end_r)
@@ -427,7 +464,7 @@ def build_xlsx_bytes(
 
     ws_expenses.freeze_panes = "A2"
     if ordered:
-        ws_expenses.auto_filter.ref = f"A1:P{exp_last_data_row}"
+        ws_expenses.auto_filter.ref = f"A1:S{exp_last_data_row}"
 
     # ------------------------------------------------------------------
     # 3. GST register sheet (blank cells for unknown values, never zero)
@@ -466,12 +503,12 @@ def build_xlsx_bytes(
             _write_text_cell(ws_gst, gst_row, 2, exp.get("vendorName") or "Unknown")
             _write_text_cell(ws_gst, gst_row, 3, exp.get("gstin"))
             _write_text_cell(ws_gst, gst_row, 4, exp.get("invoiceNumber"))
-            _write_money_cell(ws_gst, gst_row, 5, exp.get("taxableValue"))
-            _write_money_cell(ws_gst, gst_row, 6, exp.get("cgst"))
-            _write_money_cell(ws_gst, gst_row, 7, exp.get("sgst"))
-            _write_money_cell(ws_gst, gst_row, 8, exp.get("igst"))
-            _write_money_cell(ws_gst, gst_row, 9, exp.get("cess"))
-            _write_money_cell(ws_gst, gst_row, 10, exp.get("total"))
+            _write_money_cell(ws_gst, gst_row, 5, _signed_dec_or_none(exp, "taxableValue"))
+            _write_money_cell(ws_gst, gst_row, 6, _signed_dec_or_none(exp, "cgst"))
+            _write_money_cell(ws_gst, gst_row, 7, _signed_dec_or_none(exp, "sgst"))
+            _write_money_cell(ws_gst, gst_row, 8, _signed_dec_or_none(exp, "igst"))
+            _write_money_cell(ws_gst, gst_row, 9, _signed_dec_or_none(exp, "cess"))
+            _write_money_cell(ws_gst, gst_row, 10, _signed_dec_or_none(exp, "total"))
             _write_text_cell(ws_gst, gst_row, 11, category)
             _write_text_cell(ws_gst, gst_row, 12, flags)
             gst_row += 1
@@ -613,7 +650,7 @@ def build_xlsx_bytes(
         _write_text_cell(ws_attention, att_row, 4, exp.get("invoiceNumber"))
         _write_text_cell(ws_attention, att_row, 5, category)
         _write_text_cell(ws_attention, att_row, 6, normalize_currency(exp.get("currency")))
-        _write_money_cell(ws_attention, att_row, 7, exp.get("total"))
+        _write_money_cell(ws_attention, att_row, 7, _signed_dec_or_none(exp, "total"))
         _write_text_cell(ws_attention, att_row, 8, status)
         _write_text_cell(ws_attention, att_row, 9, dedup_reasons)
         att_row += 1
@@ -734,7 +771,7 @@ def build_xlsx_bytes(
     tag_counts: dict[tuple[str, str], int] = defaultdict(int)
     for exp in ordered:
         cur = normalize_currency(exp.get("currency"))
-        amt = to_decimal(exp.get("total")) or Decimal("0")
+        amt = signed_expense_amount(exp, "total") or Decimal("0")
         seen_t: set[str] = set()
         for raw_t in exp.get("tags") or []:
             if isinstance(raw_t, str) and raw_t.strip():

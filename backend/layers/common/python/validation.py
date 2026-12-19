@@ -98,10 +98,14 @@ def compute_dup_hash(
     vendor_name: str | None,
     invoice_date: str | None,
     total: Decimal | str | int | None,
+    *,
+    document_type: str | None = "INVOICE",
 ) -> str | None:
     """
     Compute SHA-256 duplicate-detection hash from normalised vendorName + invoiceDate + total.
-    Returns None when any of the three components is missing.
+    For INVOICE (or None), the hash payload stays unchanged so existing records are not re-hashed;
+    for non-INVOICE document types (CREDIT_NOTE, RETURN, OTHER), `|documentType` is appended so
+    credit notes never collide with the original invoice.
     """
     if not isinstance(vendor_name, str) or not vendor_name.strip():
         return None
@@ -115,9 +119,13 @@ def compute_dup_hash(
     if not norm_vendor:
         return None
     norm_date = invoice_date.strip()
-    norm_total = format(total_dec.quantize(Decimal("0.01")), "f")
+    norm_total = format(abs(total_dec).quantize(Decimal("0.01")), "f")
 
-    payload = f"{norm_vendor}|{norm_date}|{norm_total}".encode("utf-8")
+    doc_type = (document_type or "INVOICE").strip().upper()
+    if doc_type != "INVOICE":
+        payload = f"{norm_vendor}|{norm_date}|{norm_total}|{doc_type}".encode("utf-8")
+    else:
+        payload = f"{norm_vendor}|{norm_date}|{norm_total}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 

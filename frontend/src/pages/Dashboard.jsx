@@ -180,6 +180,15 @@ export default function Dashboard({
     return Array.from(map.entries());
   }, [summary?.topVendors]);
 
+  const paymentMethodByCurrency = useMemo(() => {
+    const map = new Map();
+    for (const row of summary?.byPaymentMethod || []) {
+      if (!map.has(row.currency)) map.set(row.currency, []);
+      map.get(row.currency).push(row);
+    }
+    return Array.from(map.entries());
+  }, [summary?.byPaymentMethod]);
+
   return (
     <section className="card">
       <div className="section-header">
@@ -284,11 +293,16 @@ export default function Dashboard({
               )}
               <div className="kpi-grid">
                 <div className="kpi-card">
-                  <div className="kpi-label">Total Spend ({curStats.currency})</div>
+                  <div className="kpi-label">Net Spend ({curStats.currency})</div>
                   <div className="kpi-value">
-                    {curStats.currency} {curStats.totalSpend}
+                    {curStats.currency} {curStats.netSpend ?? curStats.totalSpend}
                   </div>
-                  <div className="kpi-sub">{formatDeltaText(curStats)}</div>
+                  <div className="kpi-sub">
+                    {Number(curStats.creditNotesTotal || 0) > 0
+                      ? `Gross ${curStats.currency} ${curStats.grossSpend} − Credits ${curStats.currency} ${curStats.creditNotesTotal} · `
+                      : ""}
+                    {formatDeltaText(curStats)}
+                  </div>
                 </div>
 
                 <div className="kpi-card">
@@ -348,6 +362,24 @@ export default function Dashboard({
                         onClick={() => onFilterExpenses({ reimbursable: "true" })}
                       >
                         {reimbursableByCur.get(curStats.currency).count} item(s) &rarr;
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {summary.refunds && (
+                  <div className="kpi-card">
+                    <div className="kpi-label">Pending Refunds ({summary.refunds.currency})</div>
+                    <div className="kpi-value">
+                      {summary.refunds.currency} {summary.refunds.pendingAmount}
+                    </div>
+                    <div className="kpi-sub">
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => onFilterExpenses({ refundStatus: "PENDING" })}
+                      >
+                        {summary.refunds.pendingCount} pending ({summary.refunds.overdueCount} overdue) &rarr;
                       </button>
                     </div>
                   </div>
@@ -576,6 +608,24 @@ export default function Dashboard({
                     valueLabel="Vendor Spend"
                     onItemClick={(_name, row) =>
                       onFilterExpenses({ vendor: row.vendorName || row.vendorKey })
+                    }
+                  />
+                )
+              )}
+
+              {(paymentMethodByCurrency.length > 0 ? paymentMethodByCurrency : [[primaryCurrency, []]]).map(
+                ([cur, rows]) => (
+                  <AccessibleChart
+                    key={`pm-${cur}`}
+                    title={`Spend by Payment Method (${cur}) — click bar to filter`}
+                    type="bar"
+                    data={rows}
+                    labelKey="paymentMethod"
+                    valueKey="totalSpend"
+                    currency={cur}
+                    valueLabel="Spend"
+                    onItemClick={(pmLabel) =>
+                      onFilterExpenses({ paymentMethod: pmLabel })
                     }
                   />
                 )

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
 import boto3
 from botocore.config import Config
 
+from analytics import is_credit_document, ist_today, parse_iso_date, to_decimal
 from config import (
     MAX_BULK_EXPENSE_IDS,
     MAX_EDIT_HISTORY_ENTRIES,
@@ -22,6 +24,7 @@ from config import (
     get_max_receipt_age_days,
     get_receipts_bucket,
     get_receipts_table_name,
+    get_refund_expected_days,
 )
 from db import (
     ConflictError,
@@ -33,6 +36,7 @@ from db import (
     query_dup_hash_matches,
     query_expenses_by_vendor_key,
     serialize_dynamodb_item,
+    transact_update_expenses,
     update_expense_optimistic,
     upsert_correction_rule,
 )
@@ -42,6 +46,12 @@ from editable_fields import (
     parse_invoice_date,
     parse_optional_money,
     parse_optional_tax_money,
+)
+from refunds import (
+    refund_tolerance_for,
+    validate_document_type,
+    validate_payment_method,
+    validate_refund_status,
 )
 from organise import (
     normalize_tag,
@@ -85,8 +95,25 @@ _EDITABLE_SCALAR_FIELDS = (
     "expenseType",
     "clientProject",
     "reimbursable",
+    "documentType",
+    "paymentMethod",
+    "refundStatus",
+    "refundExpectedBy",
+    "refundedAmount",
 )
-_ORGANISE_FIELDS = frozenset({"tags", "notes", "expenseType", "clientProject", "reimbursable"})
+_ORGANISE_FIELDS = frozenset(
+    {
+        "tags",
+        "notes",
+        "expenseType",
+        "clientProject",
+        "reimbursable",
+        "paymentMethod",
+        "refundStatus",
+        "refundExpectedBy",
+        "refundedAmount",
+    }
+)
 _TAX_BREAKUP_FIELDS = frozenset({"taxableValue", "cgst", "sgst", "igst", "cess"})
 _MONEY_FIELDS = frozenset({"subtotal", "tax", "total"}) | _TAX_BREAKUP_FIELDS
 _CATEGORY_ISSUE_CODES = frozenset(
@@ -223,6 +250,17 @@ def _handle_patch_expense(
             elif field == "gstin":
                 cleaned_gstin = _clean_optional_str(raw_val, "gstin", 20)
                 new_val = cleaned_gstin.upper() if cleaned_gstin else None
+            elif field == "documentType":
+                new_val = validate_document_type(raw_val)
+            elif field == "paymentMethod":
+                new_val = validate_payment_method(raw_val)
+            elif field == "refundStatus":
+                new_val = validate_refund_status(raw_val)
+            elif field == "refundExpectedBy":
+                new_val = parse_invoice_date(raw_val, "refundExpectedBy", allow_relative=False)
+            elif field == "refundedAmount":
+                amt = _parse_optional_tax_money(raw_val, "refundedAmount")
+                new_val = amt if amt is not None else Decimal("0")
             else:
                 new_val = _clean_optional_str(raw_val, field)
 
@@ -321,6 +359,7 @@ def _handle_patch_expense(
         merged_state.get("vendorName"),
         merged_state.get("invoiceDate"),
         merged_state.get("total"),
+        document_type=merged_state.get("documentType") or "INVOICE",
     )
     existing_dup_ids: list[str] = []
     if dup_hash:
@@ -375,6 +414,8 @@ def _handle_patch_expense(
     }
     if "taxableValue" in changed_fields:
         updates["taxableValueDerived"] = False
+    if "paymentMethod" in changed_fields:
+        updates["paymentMethodSource"] = "USER"
     if vendor_key:
         updates["vendorKey"] = vendor_key
     if final_dup_hash:
@@ -754,8 +795,290 @@ def _handle_bulk_organise(
     return json_response(200, {"results": results, "summary": summary})
 
 
+def _handle_post_refund(
+    user_id: str,
+    expense_id: str,
+    event: dict[str, Any],
+    request_id: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if event.get("body"):
+        try:
+            payload = parse_json_body(event)
+        except ValueError as exc:
+            return error_response(400, "INVALID_JSON", str(exc))
+
+    expenses_table = get_expenses_table_name()
+    current_raw = get_expense_by_id(expenses_table, user_id, expense_id, raw=True)
+    if not current_raw:
+        return error_response(404, "NOT_FOUND", "Expense not found.")
+
+    current = serialize_dynamodb_item(current_raw)
+    try:
+        next_status = validate_refund_status(payload.get("status") or "PENDING")
+        raw_exp_by = payload.get("expectedBy")
+        if raw_exp_by is None or str(raw_exp_by).strip() == "":
+            expected_by = (ist_today() + timedelta(days=get_refund_expected_days())).isoformat()
+        else:
+            expected_by = parse_iso_date(str(raw_exp_by)).isoformat()
+
+        total_dec = to_decimal(current_raw.get("total"))
+        raw_ref_amt = payload.get("refundAmount")
+        if raw_ref_amt is not None and raw_ref_amt != "":
+            pending_amt = _parse_optional_tax_money(raw_ref_amt, "refundAmount")
+            if pending_amt is None or pending_amt <= Decimal("0"):
+                raise ValidationError("INVALID_AMOUNT", "refundAmount must be greater than zero.")
+            if total_dec is not None and pending_amt > total_dec:
+                raise ValidationError("INVALID_AMOUNT", "refundAmount cannot exceed expense total.")
+        else:
+            pending_amt = total_dec if total_dec is not None and total_dec > Decimal("0") else None
+    except ValueError as exc:
+        return error_response(400, "INVALID_DATE", str(exc))
+    except ValidationError as exc:
+        return error_response(400, exc.code, exc.message)
+
+    now = utc_now_iso()
+    expected_version = int(current_raw.get("version") or 1)
+    if isinstance(payload.get("version"), int) and not isinstance(payload.get("version"), bool):
+        expected_version = payload["version"]
+
+    edit_history = list(current_raw.get("editHistory") or [])
+    old_status = str(current.get("refundStatus") or "NONE")
+    edit_history.append(
+        {"field": "refundStatus", "old": old_status, "new": next_status, "timestamp": now}
+    )
+    if expected_by != current.get("refundExpectedBy"):
+        edit_history.append(
+            {
+                "field": "refundExpectedBy",
+                "old": current.get("refundExpectedBy"),
+                "new": expected_by,
+                "timestamp": now,
+            }
+        )
+    edit_history = edit_history[-MAX_EDIT_HISTORY_ENTRIES:]
+
+    updates: dict[str, Any] = {
+        "refundStatus": next_status,
+        "refundExpectedBy": expected_by,
+        "refundedAmount": to_decimal(current_raw.get("refundedAmount")) or Decimal("0"),
+        "editHistory": edit_history,
+        "updatedAt": now,
+    }
+    if pending_amt is not None:
+        updates["pendingRefundAmount"] = pending_amt
+
+    try:
+        updated = update_expense_optimistic(
+            expenses_table,
+            user_id,
+            expense_id,
+            expected_version=expected_version,
+            updates=updates,
+        )
+    except ConflictError as exc:
+        return error_response(409, "CONFLICT", str(exc))
+
+    logger.info(
+        "Updated refund tracking state",
+        extra={"requestId": request_id, "userId": user_id, "expenseId": expense_id, "refundStatus": next_status},
+    )
+    return json_response(200, {"expense": updated})
+
+
+def _handle_link_credit_note(
+    user_id: str,
+    credit_id: str,
+    event: dict[str, Any],
+    request_id: str | None,
+) -> dict[str, Any]:
+    try:
+        payload = parse_json_body(event)
+    except ValueError as exc:
+        return error_response(400, "INVALID_JSON", str(exc))
+
+    original_id = str(payload.get("originalId") or "").strip()
+    if not original_id:
+        return error_response(400, "INVALID_REQUEST", "originalId is required.")
+    if original_id == credit_id:
+        return error_response(400, "INVALID_LINK", "Cannot link a document to itself.")
+
+    expenses_table = get_expenses_table_name()
+    credit_raw = get_expense_by_id(expenses_table, user_id, credit_id, raw=True)
+    orig_raw = get_expense_by_id(expenses_table, user_id, original_id, raw=True)
+    if not credit_raw or not orig_raw:
+        return error_response(404, "NOT_FOUND", "Expense not found.")
+
+    if not is_credit_document(credit_raw):
+        return error_response(400, "INVALID_DOCUMENT_TYPE", "Only a CREDIT_NOTE or RETURN can be linked.")
+    if is_credit_document(orig_raw):
+        return error_response(400, "INVALID_DOCUMENT_TYPE", "Target originalId must be an INVOICE.")
+    if credit_raw.get("linkedExpenseId"):
+        return error_response(
+            409,
+            "ALREADY_LINKED",
+            "Credit note is already linked to an original invoice. Unlink it first.",
+        )
+
+    credit_amt = abs(to_decimal(credit_raw.get("total")) or Decimal("0"))
+    orig_total = to_decimal(orig_raw.get("total")) or Decimal("0")
+    if credit_amt <= Decimal("0") or orig_total <= Decimal("0"):
+        return error_response(400, "INVALID_AMOUNT", "Both documents must have valid positive amounts.")
+
+    orig_refunded = to_decimal(orig_raw.get("refundedAmount")) or Decimal("0")
+    new_orig_refunded = orig_refunded + credit_amt
+    if new_orig_refunded > orig_total:
+        return error_response(
+            409,
+            "OVER_REFUND",
+            f"Linking {credit_amt} would raise refunded total ({new_orig_refunded}) above original invoice total ({orig_total}).",
+        )
+
+    tol = refund_tolerance_for(orig_total)
+    orig_new_status = "REFUNDED" if abs(orig_total - new_orig_refunded) <= tol or new_orig_refunded >= orig_total else "PARTIAL"
+    now = utc_now_iso()
+
+    credit_history = list(credit_raw.get("editHistory") or [])
+    credit_history.append(
+        {"field": "linkedExpenseId", "old": None, "new": original_id, "timestamp": now}
+    )
+    orig_history = list(orig_raw.get("editHistory") or [])
+    orig_history.append(
+        {
+            "field": "refundStatus",
+            "old": str(orig_raw.get("refundStatus") or "NONE"),
+            "new": orig_new_status,
+            "timestamp": now,
+        }
+    )
+    orig_history.append(
+        {
+            "field": "refundedAmount",
+            "old": str(orig_refunded),
+            "new": str(new_orig_refunded),
+            "timestamp": now,
+        }
+    )
+
+    credit_updates: dict[str, Any] = {
+        "linkedExpenseId": original_id,
+        "refundStatus": "REFUNDED",
+        "editHistory": credit_history[-MAX_EDIT_HISTORY_ENTRIES:],
+        "updatedAt": now,
+    }
+    if not credit_raw.get("category") and orig_raw.get("category"):
+        credit_updates["category"] = orig_raw["category"]
+        credit_updates["categorySource"] = orig_raw.get("categorySource") or CategorySource.RULE.value
+
+    orig_updates: dict[str, Any] = {
+        "refundedAmount": new_orig_refunded,
+        "refundStatus": orig_new_status,
+        "editHistory": orig_history[-MAX_EDIT_HISTORY_ENTRIES:],
+        "updatedAt": now,
+    }
+
+    try:
+        transact_update_expenses(
+            expenses_table,
+            user_id,
+            first_expense_id=credit_id,
+            first_expected_version=int(credit_raw["version"]) if credit_raw.get("version") is not None else None,
+            first_updates=credit_updates,
+            second_expense_id=original_id,
+            second_expected_version=int(orig_raw["version"]) if orig_raw.get("version") is not None else None,
+            second_updates=orig_updates,
+        )
+    except ConflictError as exc:
+        return error_response(409, "CONFLICT", str(exc))
+
+    updated_credit = get_expense_by_id(expenses_table, user_id, credit_id)
+    updated_orig = get_expense_by_id(expenses_table, user_id, original_id)
+    logger.info(
+        "Linked credit note to original invoice",
+        extra={"requestId": request_id, "userId": user_id, "creditId": credit_id, "originalId": original_id, "origRefundStatus": orig_new_status},
+    )
+    return json_response(200, {"expense": updated_credit, "original": updated_orig})
+
+
+def _handle_unlink_credit_note(
+    user_id: str,
+    credit_id: str,
+    request_id: str | None,
+) -> dict[str, Any]:
+    expenses_table = get_expenses_table_name()
+    credit_raw = get_expense_by_id(expenses_table, user_id, credit_id, raw=True)
+    if not credit_raw:
+        return error_response(404, "NOT_FOUND", "Credit note not found.")
+
+    original_id = str(credit_raw.get("linkedExpenseId") or "").strip()
+    if not original_id:
+        return error_response(400, "NOT_LINKED", "Credit note is not linked to any invoice.")
+
+    orig_raw = get_expense_by_id(expenses_table, user_id, original_id, raw=True)
+    if not orig_raw:
+        return error_response(404, "NOT_FOUND", "Linked original invoice not found.")
+
+    credit_amt = abs(to_decimal(credit_raw.get("total")) or Decimal("0"))
+    orig_refunded = to_decimal(orig_raw.get("refundedAmount")) or Decimal("0")
+    new_orig_refunded = max(Decimal("0"), orig_refunded - credit_amt)
+
+    if new_orig_refunded > Decimal("0"):
+        orig_new_status = "PARTIAL"
+    elif orig_raw.get("refundExpectedBy"):
+        orig_new_status = "PENDING"
+    else:
+        orig_new_status = "NONE"
+
+    now = utc_now_iso()
+    credit_history = list(credit_raw.get("editHistory") or [])
+    credit_history.append(
+        {"field": "linkedExpenseId", "old": original_id, "new": None, "timestamp": now}
+    )
+    orig_history = list(orig_raw.get("editHistory") or [])
+    orig_history.append(
+        {
+            "field": "refundStatus",
+            "old": str(orig_raw.get("refundStatus") or "NONE"),
+            "new": orig_new_status,
+            "timestamp": now,
+        }
+    )
+
+    try:
+        transact_update_expenses(
+            expenses_table,
+            user_id,
+            first_expense_id=credit_id,
+            first_expected_version=int(credit_raw["version"]) if credit_raw.get("version") is not None else None,
+            first_updates={
+                "linkedExpenseId": None,
+                "refundStatus": "NONE",
+                "editHistory": credit_history[-MAX_EDIT_HISTORY_ENTRIES:],
+                "updatedAt": now,
+            },
+            second_expense_id=original_id,
+            second_expected_version=int(orig_raw["version"]) if orig_raw.get("version") is not None else None,
+            second_updates={
+                "refundedAmount": new_orig_refunded,
+                "refundStatus": orig_new_status,
+                "editHistory": orig_history[-MAX_EDIT_HISTORY_ENTRIES:],
+                "updatedAt": now,
+            },
+        )
+    except ConflictError as exc:
+        return error_response(409, "CONFLICT", str(exc))
+
+    updated_credit = get_expense_by_id(expenses_table, user_id, credit_id)
+    updated_orig = get_expense_by_id(expenses_table, user_id, original_id)
+    logger.info(
+        "Unlinked credit note from original invoice",
+        extra={"requestId": request_id, "userId": user_id, "creditId": credit_id, "originalId": original_id},
+    )
+    return json_response(200, {"expense": updated_credit, "original": updated_orig})
+
+
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
-    """Route expense review, edit, confirm, and bulk recategorize endpoints."""
+    """Route expense review, edit, confirm, refund, link/unlink, and bulk recategorize endpoints."""
     request_id = extract_request_id(event)
     user_id = extract_user_id(event)
     if not user_id:
@@ -783,5 +1106,11 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return _handle_patch_expense(user_id, expense_id, event, request_id)
     if method == "POST" and raw_path.endswith("/confirm"):
         return _handle_confirm_expense(user_id, expense_id, event, request_id)
+    if method == "POST" and raw_path.endswith("/refund"):
+        return _handle_post_refund(user_id, expense_id, event, request_id)
+    if method == "POST" and raw_path.endswith("/link"):
+        return _handle_link_credit_note(user_id, expense_id, event, request_id)
+    if method == "POST" and raw_path.endswith("/unlink"):
+        return _handle_unlink_credit_note(user_id, expense_id, request_id)
 
     return error_response(405, "METHOD_NOT_ALLOWED", "Unsupported method or route.")

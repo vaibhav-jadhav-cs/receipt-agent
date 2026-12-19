@@ -12,7 +12,10 @@ from urllib.parse import parse_qs
 
 from analytics import parse_iso_date, to_decimal
 from config import (
+    DOCUMENT_TYPES,
     MAX_SEARCH_SCAN_ITEMS,
+    PAYMENT_METHODS,
+    REFUND_STATUSES,
     TAGS_CACHE_TTL_SECONDS,
     CategorySource,
     ExpenseStatus,
@@ -147,6 +150,36 @@ def _handle_list_expenses(
 
         reimbursable_filter = _parse_bool_filter(params.get("reimbursable"), "reimbursable")
 
+        doc_type_filter = (params.get("documentType") or "").strip().upper() or None
+        if doc_type_filter == "ALL":
+            doc_type_filter = None
+        if doc_type_filter and doc_type_filter not in DOCUMENT_TYPES:
+            return error_response(
+                400,
+                "INVALID_DOCUMENT_TYPE",
+                f"documentType must be one of {list(DOCUMENT_TYPES)}.",
+            )
+
+        payment_method_filter = (params.get("paymentMethod") or "").strip().upper() or None
+        if payment_method_filter == "ALL":
+            payment_method_filter = None
+        if payment_method_filter and payment_method_filter not in PAYMENT_METHODS:
+            return error_response(
+                400,
+                "INVALID_PAYMENT_METHOD",
+                f"paymentMethod must be one of {list(PAYMENT_METHODS)}.",
+            )
+
+        refund_status_filter = (params.get("refundStatus") or "").strip().upper() or None
+        if refund_status_filter == "ALL":
+            refund_status_filter = None
+        if refund_status_filter and refund_status_filter not in REFUND_STATUSES:
+            return error_response(
+                400,
+                "INVALID_REFUND_STATUS",
+                f"refundStatus must be one of {list(REFUND_STATUSES)}.",
+            )
+
         raw_tags = _extract_multi_param(event, "tag")
         required_tags: list[str] = []
         for rt in raw_tags:
@@ -263,6 +296,21 @@ def _handle_list_expenses(
 
         if reimbursable_filter is not None:
             if bool(item.get("reimbursable", False)) is not reimbursable_filter:
+                continue
+
+        if doc_type_filter:
+            item_dt = str(item.get("documentType") or "INVOICE").strip().upper()
+            if item_dt != doc_type_filter:
+                continue
+
+        if payment_method_filter:
+            item_pm = str(item.get("paymentMethod") or "UNKNOWN").strip().upper()
+            if item_pm != payment_method_filter:
+                continue
+
+        if refund_status_filter:
+            item_rs = str(item.get("refundStatus") or "NONE").strip().upper()
+            if item_rs != refund_status_filter:
                 continue
 
         if required_tags:

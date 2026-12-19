@@ -20,6 +20,9 @@ const REIMB_OPTIONS = [
   { value: "false", label: "Non-reimbursable" },
 ];
 const SOURCE_OPTIONS = ["ALL", "RULE", "AGENT", "USER"];
+const DOC_TYPE_OPTIONS = ["ALL", "INVOICE", "CREDIT_NOTE", "RETURN", "OTHER"];
+const PAYMENT_METHOD_OPTIONS = ["ALL", "UPI", "CARD", "NETBANKING", "WALLET", "CASH", "UNKNOWN"];
+const REFUND_STATUS_OPTIONS = ["ALL", "NONE", "PENDING", "PARTIAL", "REFUNDED", "REJECTED"];
 
 function readFiltersFromUrl() {
   if (typeof window === "undefined") return {};
@@ -32,6 +35,9 @@ function readFiltersFromUrl() {
     status: params.get("status") || "ALL",
     category: params.get("category") || "ALL",
     source: params.get("categorySource") || "ALL",
+    documentType: params.get("documentType") || "ALL",
+    paymentMethod: params.get("paymentMethod") || "ALL",
+    refundStatus: params.get("refundStatus") || "ALL",
     vendor: params.get("vendor") || "",
     from: params.get("from") || "",
     to: params.get("to") || "",
@@ -98,6 +104,15 @@ export default function Expenses({
     initialFilter?.category || urlInit.category || "ALL"
   );
   const [sourceFilter, setSourceFilter] = useState(urlInit.source || "ALL");
+  const [docTypeFilter, setDocTypeFilter] = useState(
+    initialFilter?.documentType || urlInit.documentType || "ALL"
+  );
+  const [paymentMethodFilter, setPaymentMethodFilter] = useState(
+    initialFilter?.paymentMethod || urlInit.paymentMethod || "ALL"
+  );
+  const [refundStatusFilter, setRefundStatusFilter] = useState(
+    initialFilter?.refundStatus || urlInit.refundStatus || "ALL"
+  );
   const [vendorFilter, setVendorFilter] = useState(initialFilter?.vendor ?? urlInit.vendor ?? "");
   const [fromDate, setFromDate] = useState(initialFilter?.from || urlInit.from || "");
   const [toDate, setToDate] = useState(initialFilter?.to || urlInit.to || "");
@@ -163,6 +178,9 @@ export default function Expenses({
     setSearchInput(initialFilter.q || "");
     setDebouncedQ(initialFilter.q || "");
     setSourceFilter("ALL");
+    setDocTypeFilter(initialFilter.documentType || "ALL");
+    setPaymentMethodFilter(initialFilter.paymentMethod || "ALL");
+    setRefundStatusFilter(initialFilter.refundStatus || "ALL");
     setMissingTaxBreakup(Boolean(initialFilter.missingTaxBreakup));
   }, [initialFilter]);
 
@@ -178,6 +196,9 @@ export default function Expenses({
     if (statusFilter && statusFilter !== "ALL") params.set("status", statusFilter);
     if (categoryFilter && categoryFilter !== "ALL") params.set("category", categoryFilter);
     if (sourceFilter && sourceFilter !== "ALL") params.set("categorySource", sourceFilter);
+    if (docTypeFilter && docTypeFilter !== "ALL") params.set("documentType", docTypeFilter);
+    if (paymentMethodFilter && paymentMethodFilter !== "ALL") params.set("paymentMethod", paymentMethodFilter);
+    if (refundStatusFilter && refundStatusFilter !== "ALL") params.set("refundStatus", refundStatusFilter);
     if (vendorFilter.trim()) params.set("vendor", vendorFilter.trim());
     if (fromDate) params.set("from", fromDate);
     if (toDate) params.set("to", toDate);
@@ -193,6 +214,9 @@ export default function Expenses({
     statusFilter,
     categoryFilter,
     sourceFilter,
+    docTypeFilter,
+    paymentMethodFilter,
+    refundStatusFilter,
     vendorFilter,
     fromDate,
     toDate,
@@ -220,6 +244,9 @@ export default function Expenses({
       status: statusFilter,
       category: categoryFilter,
       categorySource: sourceFilter,
+      documentType: docTypeFilter,
+      paymentMethod: paymentMethodFilter,
+      refundStatus: refundStatusFilter,
       vendor: vendorFilter,
       from: fromDate,
       to: toDate,
@@ -237,6 +264,9 @@ export default function Expenses({
       statusFilter,
       categoryFilter,
       sourceFilter,
+      docTypeFilter,
+      paymentMethodFilter,
+      refundStatusFilter,
       vendorFilter,
       fromDate,
       toDate,
@@ -296,6 +326,9 @@ export default function Expenses({
     setStatusFilter("ALL");
     setCategoryFilter("ALL");
     setSourceFilter("ALL");
+    setDocTypeFilter("ALL");
+    setPaymentMethodFilter("ALL");
+    setRefundStatusFilter("ALL");
     setVendorFilter("");
     setFromDate("");
     setToDate("");
@@ -705,6 +738,54 @@ export default function Expenses({
             onChange={(e) => setSourceFilter(e.target.value)}
           >
             {SOURCE_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt}
+              </option>
+            ))}
+          </select>
+
+          <label htmlFor="expense-doctype-filter" className="muted" style={{ margin: 0 }}>
+            Doc Type:
+          </label>
+          <select
+            id="expense-doctype-filter"
+            className="select-input"
+            value={docTypeFilter}
+            onChange={(e) => setDocTypeFilter(e.target.value)}
+          >
+            {DOC_TYPE_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt}
+              </option>
+            ))}
+          </select>
+
+          <label htmlFor="expense-pm-filter" className="muted" style={{ margin: 0 }}>
+            Payment:
+          </label>
+          <select
+            id="expense-pm-filter"
+            className="select-input"
+            value={paymentMethodFilter}
+            onChange={(e) => setPaymentMethodFilter(e.target.value)}
+          >
+            {PAYMENT_METHOD_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt}
+              </option>
+            ))}
+          </select>
+
+          <label htmlFor="expense-refund-filter" className="muted" style={{ margin: 0 }}>
+            Refund:
+          </label>
+          <select
+            id="expense-refund-filter"
+            className="select-input"
+            value={refundStatusFilter}
+            onChange={(e) => setRefundStatusFilter(e.target.value)}
+          >
+            {REFUND_STATUS_OPTIONS.map((opt) => (
               <option key={opt} value={opt}>
                 {opt}
               </option>

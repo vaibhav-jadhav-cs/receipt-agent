@@ -11,6 +11,7 @@ from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 from config import (
@@ -40,6 +41,9 @@ _MONEY_FIELD_KEYS = frozenset(
         "price",
         "quantity",
         "monthlyLimit",
+        "refundedAmount",
+        "pendingRefundAmount",
+        "amount",
     }
 )
 
@@ -1665,3 +1669,86 @@ def record_warranty_reminder_sent(
         ExpressionAttributeNames={"#stage": stage},
         ExpressionAttributeValues=vals,
     )
+
+
+def transact_update_expenses(
+    table_name: str,
+    user_id: str,
+    *,
+    first_expense_id: str,
+    first_expected_version: int | None,
+    first_updates: dict[str, Any],
+    second_expense_id: str,
+    second_expected_version: int | None,
+    second_updates: dict[str, Any],
+) -> None:
+    """
+    Atomically update two Expenses items for `user_id` with optimistic version checks.
+    Raises ConflictError if either item fails its version condition.
+    """
+    serializer = TypeSerializer()
+    client = boto3.client("dynamodb")
+
+    def _build_update(
+        exp_id: str,
+        expected_ver: int | None,
+        updates: dict[str, Any],
+        prefix: str,
+    ) -> dict[str, Any]:
+        sanitized = sanitize_for_dynamodb(updates)
+        set_parts: list[str] = ["#ver = :next_ver"]
+        remove_parts: list[str] = []
+        names: dict[str, str] = {"#ver": "version"}
+        if expected_ver is None:
+            condition = "attribute_exists(expenseId) AND attribute_not_exists(#ver)"
+            values: dict[str, Any] = {
+                ":next_ver": serializer.serialize(2),
+            }
+        else:
+            condition = "attribute_exists(expenseId) AND #ver = :exp_ver"
+            values = {
+                ":exp_ver": serializer.serialize(expected_ver),
+                ":next_ver": serializer.serialize(expected_ver + 1),
+            }
+        idx = 0
+        for attr, val in sanitized.items():
+            if attr in ("userId", "expenseId", "version"):
+                continue
+            idx += 1
+            n_ph = f"#{prefix}k{idx}"
+            v_ph = f":{prefix}v{idx}"
+            if val is None and attr in ("linkedExpenseId", "invoiceDate", "vendorKey", "dupHash"):
+                names[n_ph] = attr
+                remove_parts.append(n_ph)
+                continue
+            names[n_ph] = attr
+            values[v_ph] = serializer.serialize(val)
+            set_parts.append(f"{n_ph} = {v_ph}")
+
+        expr = "SET " + ", ".join(set_parts)
+        if remove_parts:
+            expr += " REMOVE " + ", ".join(remove_parts)
+        return {
+            "Update": {
+                "TableName": table_name,
+                "Key": {
+                    "userId": serializer.serialize(user_id),
+                    "expenseId": serializer.serialize(exp_id),
+                },
+                "UpdateExpression": expr,
+                "ConditionExpression": condition,
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": values,
+            }
+        }
+
+    transact_items = [
+        _build_update(first_expense_id, first_expected_version, first_updates, "a"),
+        _build_update(second_expense_id, second_expected_version, second_updates, "b"),
+    ]
+    try:
+        client.transact_write_items(TransactItems=transact_items)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+            raise ConflictError("One or both expenses were modified concurrently.") from exc
+        raise

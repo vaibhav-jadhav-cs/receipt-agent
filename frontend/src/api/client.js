@@ -57,6 +57,9 @@ export async function listExpenses({
   status,
   category,
   categorySource,
+  documentType,
+  paymentMethod,
+  refundStatus,
   vendor,
   from,
   to,
@@ -80,6 +83,9 @@ export async function listExpenses({
   if (status && status !== "ALL") params.set("status", status);
   if (category && category !== "ALL") params.set("category", category);
   if (categorySource && categorySource !== "ALL") params.set("categorySource", categorySource);
+  if (documentType && documentType !== "ALL") params.set("documentType", documentType);
+  if (paymentMethod && paymentMethod !== "ALL") params.set("paymentMethod", paymentMethod);
+  if (refundStatus && refundStatus !== "ALL") params.set("refundStatus", refundStatus);
   if (vendor && vendor.trim()) params.set("vendor", vendor.trim());
   if (from) params.set("from", from);
   if (to) params.set("to", to);
@@ -130,6 +136,31 @@ export async function proposeVoiceEdit(expenseId, { transcript, locale = "en-IN"
   return apiFetch(`/expenses/${encodeURIComponent(expenseId)}/voice-edit`, {
     method: "POST",
     body: JSON.stringify({ transcript, locale }),
+  });
+}
+
+export async function markRefundPending(expenseId, { status = "PENDING", expectedBy, refundAmount, version } = {}) {
+  return apiFetch(`/expenses/${encodeURIComponent(expenseId)}/refund`, {
+    method: "POST",
+    body: JSON.stringify({
+      status,
+      ...(expectedBy ? { expectedBy } : {}),
+      ...(refundAmount !== undefined && refundAmount !== "" ? { refundAmount } : {}),
+      ...(version !== undefined ? { version } : {}),
+    }),
+  });
+}
+
+export async function linkCreditNote(creditId, originalId) {
+  return apiFetch(`/expenses/${encodeURIComponent(creditId)}/link`, {
+    method: "POST",
+    body: JSON.stringify({ originalId }),
+  });
+}
+
+export async function unlinkCreditNote(creditId) {
+  return apiFetch(`/expenses/${encodeURIComponent(creditId)}/unlink`, {
+    method: "POST",
   });
 }
 

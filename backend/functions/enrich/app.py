@@ -21,6 +21,7 @@ from config import (
 from db import increment_daily_warranty_llm_counter
 from llm_provider import invoke_structured_text_tool, is_role_configured, safe_llm_error_code
 from parsing import extract_ocr_lines_from_textract
+from refunds import detect_document_type, detect_payment_method
 from utils import get_logger
 from warranty import detect_warranty_candidates_deterministic
 
@@ -220,6 +221,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     extraction = event.get("extraction") or {}
 
     ocr_lines = _load_ocr_lines(bucket, user_id, receipt_id)
+    document_type = detect_document_type(extraction, ocr_lines=ocr_lines)
+    payment_method = detect_payment_method(ocr_lines=ocr_lines, extraction=extraction)
     durable, ambiguous, (printed_months, printed_snippet) = detect_warranty_candidates_deterministic(
         extraction,
         ocr_lines=ocr_lines,
@@ -239,6 +242,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         extra={
             "userId": user_id,
             "receiptId": receipt_id,
+            "documentType": document_type,
+            "paymentMethod": payment_method,
             "deterministicWarrantyCount": len(durable),
             "ambiguousCount": len(ambiguous),
             "llmWarrantyCount": len(llm_candidates),
@@ -246,8 +251,8 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         },
     )
     return {
-        "documentType": "INVOICE",
-        "paymentMethod": "UNKNOWN",
+        "documentType": document_type,
+        "paymentMethod": payment_method,
         "paymentMethodSource": "PRINTED",
         "warrantyCandidates": warranty_candidates,
     }

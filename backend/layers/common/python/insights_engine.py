@@ -9,7 +9,15 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
-from analytics import compute_budget_statuses, fmt_money, ist_today, normalize_currency, to_decimal
+from analytics import (
+    compute_budget_statuses,
+    fmt_money,
+    is_credit_document,
+    ist_today,
+    normalize_currency,
+    to_decimal,
+)
+from refunds import find_refund_match_candidates
 from config import BUDGET_TOTAL_KEY, DEFAULT_NEW_VENDOR_LARGE_THRESHOLD, DEFAULT_SPEND_SPIKE_MIN_AMOUNT
 from vendor_key import normalize_vendor_key
 
@@ -424,6 +432,107 @@ def _detect_budget_alerts(
     return insights
 
 
+def _detect_overdue_refunds(
+    raw_expenses: list[dict[str, Any]],
+    *,
+    reference_date: date,
+) -> list[dict[str, Any]]:
+    """Detect expenses marked PENDING refund past refundExpectedBy (idempotent per expense & week)."""
+    today_iso = reference_date.isoformat()
+    iso_year, iso_week, _ = reference_date.isocalendar()
+    week_key = f"{iso_year}-W{iso_week:02d}"
+    insights: list[dict[str, Any]] = []
+
+    for exp in raw_expenses:
+        if str(exp.get("refundStatus") or "NONE").strip().upper() != "PENDING":
+            continue
+        expected_by = str(exp.get("refundExpectedBy") or "").strip()[:10]
+        if not expected_by or expected_by >= today_iso:
+            continue
+
+        exp_id = str(exp.get("expenseId") or "")
+        if not exp_id:
+            continue
+        cur = normalize_currency(exp.get("currency"))
+        amt = to_decimal(exp.get("pendingRefundAmount")) or to_decimal(exp.get("total")) or Decimal("0")
+        vname = str(exp.get("vendorName") or "Unknown vendor").strip() or "Unknown vendor"
+        days_overdue = (reference_date - date.fromisoformat(expected_by)).days
+
+        insights.append(
+            {
+                "insightId": f"REFUND_OVERDUE#{exp_id}#{week_key}",
+                "type": "REFUND_OVERDUE",
+                "severity": "WARNING",
+                "data": {
+                    "title": f"Refund overdue from {vname}",
+                    "message": (
+                        f"Pending refund of {cur} {fmt_money(amt)} from {vname} was expected by "
+                        f"{expected_by} ({days_overdue} day(s) overdue)."
+                    ),
+                    "expenseId": exp_id,
+                    "expenseIds": [exp_id],
+                    "vendorName": vname,
+                    "currency": cur,
+                    "amount": fmt_money(amt),
+                    "expectedBy": expected_by,
+                    "daysOverdue": days_overdue,
+                    "week": week_key,
+                },
+            }
+        )
+    return insights
+
+
+def _detect_refund_match_suggestions(
+    raw_expenses: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Detect unlinked CREDIT_NOTE/RETURN expenses with candidate original invoices."""
+    insights: list[dict[str, Any]] = []
+    for exp in raw_expenses:
+        if not is_credit_document(exp):
+            continue
+        if exp.get("linkedExpenseId"):
+            continue
+        exp_id = str(exp.get("expenseId") or "")
+        if not exp_id:
+            continue
+
+        candidates = list(exp.get("suggestedMatches") or [])
+        if not candidates:
+            candidates = find_refund_match_candidates(exp, raw_expenses)
+        if not candidates:
+            continue
+
+        top = candidates[0]
+        cur = normalize_currency(exp.get("currency"))
+        amt = abs(to_decimal(exp.get("total")) or Decimal("0"))
+        vname = str(exp.get("vendorName") or "Unknown").strip() or "Unknown"
+
+        insights.append(
+            {
+                "insightId": f"REFUND_MATCH_SUGGESTED#{exp_id}",
+                "type": "REFUND_MATCH_SUGGESTED",
+                "severity": "INFO",
+                "data": {
+                    "title": f"Possible refund match for {vname}",
+                    "message": (
+                        f"Unlinked credit note ({cur} {fmt_money(amt)}) matches invoice from "
+                        f"{top.get('vendorName', vname)} on {top.get('invoiceDate', 'unknown date')}: "
+                        f"{top.get('reason', '')}."
+                    ),
+                    "expenseId": exp_id,
+                    "expenseIds": [exp_id, str(top.get("expenseId") or "")],
+                    "creditId": exp_id,
+                    "suggestedOriginalId": top.get("expenseId"),
+                    "currency": cur,
+                    "amount": fmt_money(amt),
+                    "candidateCount": len(candidates),
+                },
+            }
+        )
+    return insights
+
+
 def detect_insights(
     raw_expenses: list[dict[str, Any]],
     *,
@@ -438,6 +547,8 @@ def detect_insights(
     ref_date = reference_date or ist_today()
     records: list[dict[str, Any]] = []
     for item in raw_expenses:
+        if is_credit_document(item):
+            continue
         status = str(item.get("status") or "").upper()
         if status not in _ALLOWED_EXPENSE_STATUSES:
             continue
@@ -494,4 +605,6 @@ def detect_insights(
                 reference_date=ref_date,
             )
         )
+    detected.extend(_detect_overdue_refunds(raw_expenses, reference_date=ref_date))
+    detected.extend(_detect_refund_match_suggestions(raw_expenses))
     return detected

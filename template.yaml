@@ -712,6 +712,7 @@ Resources:
           EXPENSES_TABLE: !Ref ExpensesTable
           CORRECTIONS_TABLE: !Ref CorrectionsTable
           CATEGORIES_TABLE: !Ref CategoriesTable
+          REFUND_EXPECTED_DAYS: !Ref RefundExpectedDays
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -779,6 +780,24 @@ Resources:
           Properties:
             ApiId: !Ref ReceiptApi
             Path: /expenses/bulk
+            Method: POST
+        MarkRefundPending:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/{expenseId}/refund
+            Method: POST
+        LinkCreditNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/{expenseId}/link
+            Method: POST
+        UnlinkCreditNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /expenses/{expenseId}/unlink
             Method: POST
 
   CategoriesApiFunction:
@@ -1640,7 +1659,11 @@ Resources:
               Effect: Allow
               Action:
                 - dynamodb:PutItem
-              Resource: !GetAtt ExpensesTable.Arn
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDupHash"
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
 
   EnrichFunction:
     Type: AWS::Serverless::Function

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import (
     BUDGET_TOTAL_KEY,
+    CREDIT_DOCUMENT_TYPES,
     DEFAULT_BUDGET_ALERT_PERCENT,
     DEFAULT_CURRENCY,
     GST_DISCLAIMER,
@@ -62,6 +63,22 @@ def to_decimal(val: Any) -> Decimal | None:
 def fmt_money(val: Decimal) -> str:
     """Format Decimal monetary value cleanly with 2 decimal places."""
     return format(val.quantize(_QUANT_2DP, rounding=ROUND_HALF_UP), "f")
+
+
+def is_credit_document(doc: dict[str, Any] | None) -> bool:
+    """Return True if documentType is CREDIT_NOTE or RETURN."""
+    if not isinstance(doc, dict):
+        return False
+    dt = str(doc.get("documentType") or "INVOICE").strip().upper()
+    return dt in CREDIT_DOCUMENT_TYPES
+
+
+def signed_expense_amount(doc: dict[str, Any], field: str = "total") -> Decimal | None:
+    """Return positive Decimal for INVOICE/OTHER and negative `-abs(val)` for CREDIT_NOTE/RETURN."""
+    dec = to_decimal(doc.get(field))
+    if dec is None:
+        return None
+    return -abs(dec) if is_credit_document(doc) else dec
 
 
 def parse_iso_date(raw: str | None) -> date:
@@ -301,7 +318,11 @@ def compute_analytics_summary(
     )
 
     cur_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    gross_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    credit_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
     cur_counts: dict[str, int] = defaultdict(int)
+    invoice_counts: dict[str, int] = defaultdict(int)
+    credit_counts: dict[str, int] = defaultdict(int)
     cur_tax_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
     prev_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
     prev_counts: dict[str, int] = defaultdict(int)
@@ -320,40 +341,74 @@ def compute_analytics_summary(
     tag_counts: dict[tuple[str, str], int] = defaultdict(int)
     type_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
     type_counts: dict[tuple[str, str], int] = defaultdict(int)
+    pm_sums: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    pm_counts: dict[tuple[str, str], int] = defaultdict(int)
     reimb_sums: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
     reimb_counts: dict[str, int] = defaultdict(int)
 
+    pending_refund_amt: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    pending_refund_cnt: dict[str, int] = defaultdict(int)
+    overdue_refund_cnt: dict[str, int] = defaultdict(int)
+    refunded_in_period: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+
+    today_ist_str = ist_today().isoformat()
     uncategorised_in_period = 0
 
     for exp in included:
         cur = normalize_currency(exp.get("currency"))
-        total_dec = to_decimal(exp.get("total")) or Decimal("0")
-        tax_dec = to_decimal(exp.get("tax")) or Decimal("0")
-        cur_totals[cur] += total_dec
+        is_credit = is_credit_document(exp)
+        raw_total = abs(to_decimal(exp.get("total")) or Decimal("0")) if is_credit else (to_decimal(exp.get("total")) or Decimal("0"))
+        signed_total = -raw_total if is_credit else raw_total
+        tax_dec = signed_expense_amount(exp, "tax") or Decimal("0")
+
+        if is_credit:
+            credit_totals[cur] += raw_total
+            credit_counts[cur] += 1
+            refunded_in_period[cur] += raw_total
+        else:
+            gross_totals[cur] += raw_total
+            invoice_counts[cur] += 1
+
+        cur_totals[cur] += signed_total
         cur_counts[cur] += 1
         cur_tax_totals[cur] += tax_dec
+
+        ref_st = str(exp.get("refundStatus") or "NONE").strip().upper()
+        if ref_st == "PENDING":
+            expected_amt = to_decimal(exp.get("pendingRefundAmount")) or raw_total
+            already_ref = to_decimal(exp.get("refundedAmount")) or Decimal("0")
+            pending_rem = max(Decimal("0"), expected_amt - already_ref)
+            pending_refund_amt[cur] += pending_rem
+            pending_refund_cnt[cur] += 1
+            exp_by = str(exp.get("refundExpectedBy") or "").strip()[:10]
+            if exp_by and exp_by < today_ist_str:
+                overdue_refund_cnt[cur] += 1
+
+        pm = str(exp.get("paymentMethod") or "UNKNOWN").strip().upper() or "UNKNOWN"
+        pm_sums[(cur, pm)] += signed_total
+        pm_counts[(cur, pm)] += 1
 
         cat = str(exp.get("category") or "").strip() or "Uncategorised"
         if cat == "Uncategorised":
             uncategorised_in_period += 1
-        cat_sums[(cur, cat)] += total_dec
+        cat_sums[(cur, cat)] += signed_total
         cat_counts[(cur, cat)] += 1
 
         inv_date = str(exp.get("invoiceDate") or "").strip()
         if len(inv_date) >= 7:
             month_key = inv_date[:7]
-            month_sums[(cur, month_key)] += total_dec
+            month_sums[(cur, month_key)] += signed_total
             month_counts[(cur, month_key)] += 1
             try:
                 wk = _week_bucket_start(inv_date[:10])
-                week_sums[(cur, wk)] += total_dec
+                week_sums[(cur, wk)] += signed_total
                 week_counts[(cur, wk)] += 1
             except ValueError:
                 pass
 
         vkey = str(exp.get("vendorKey") or "").strip() or str(exp.get("vendorName") or "Unknown").strip().lower()
         vname = str(exp.get("vendorName") or "Unknown").strip() or "Unknown"
-        vendor_sums[(cur, vkey)] += total_dec
+        vendor_sums[(cur, vkey)] += signed_total
         vendor_counts[(cur, vkey)] += 1
         vendor_labels[(cur, vkey)] = vname
 
@@ -363,22 +418,21 @@ def compute_analytics_summary(
                 t_norm = raw_tag.strip()
                 if t_norm not in seen_exp_tags:
                     seen_exp_tags.add(t_norm)
-                    tag_sums[(cur, t_norm)] += total_dec
+                    tag_sums[(cur, t_norm)] += signed_total
                     tag_counts[(cur, t_norm)] += 1
 
         raw_type = str(exp.get("expenseType") or "").strip().upper()
         exp_type = raw_type if raw_type in ("BUSINESS", "PERSONAL") else "UNSET"
-        type_sums[(cur, exp_type)] += total_dec
+        type_sums[(cur, exp_type)] += signed_total
         type_counts[(cur, exp_type)] += 1
 
         if bool(exp.get("reimbursable", False)):
-            reimb_sums[cur] += total_dec
+            reimb_sums[cur] += signed_total
             reimb_counts[cur] += 1
 
     for exp in prev_included:
         cur = normalize_currency(exp.get("currency"))
-        total_dec = to_decimal(exp.get("total")) or Decimal("0")
-        prev_totals[cur] += total_dec
+        prev_totals[cur] += signed_expense_amount(exp, "total") or Decimal("0")
         prev_counts[cur] += 1
 
     all_currencies = sorted(
@@ -390,13 +444,18 @@ def compute_analytics_summary(
 
     currency_summaries: list[dict[str, Any]] = []
     for cur in all_currencies:
-        tot = cur_totals[cur]
+        net = cur_totals[cur]
+        gross = gross_totals[cur]
+        cred = credit_totals[cur]
         cnt = cur_counts[cur]
+        inv_cnt = invoice_counts[cur]
+        cred_cnt = credit_counts[cur]
         tax_tot = cur_tax_totals[cur]
-        avg = (tot / Decimal(cnt)) if cnt > 0 else Decimal("0")
+        # Average bill uses INVOICE documents only (never diluted/distorted by credit notes).
+        avg = (gross / Decimal(inv_cnt)) if inv_cnt > 0 else Decimal("0")
         prev_tot = prev_totals[cur]
         prev_cnt = prev_counts[cur]
-        change_amt = tot - prev_tot
+        change_amt = net - prev_tot
         change_pct: str | None = None
         if prev_tot > Decimal("0"):
             pct = (change_amt / prev_tot) * Decimal("100")
@@ -405,9 +464,14 @@ def compute_analytics_summary(
         currency_summaries.append(
             {
                 "currency": cur,
-                "totalSpend": fmt_money(tot),
+                "totalSpend": fmt_money(net),
+                "grossSpend": fmt_money(gross),
+                "creditNotesTotal": fmt_money(cred),
+                "netSpend": fmt_money(net),
                 "totalTax": fmt_money(tax_tot),
                 "expenseCount": cnt,
+                "invoiceCount": inv_cnt,
+                "creditNoteCount": cred_cnt,
                 "averageBill": fmt_money(avg),
                 "previousTotalSpend": fmt_money(prev_tot),
                 "previousExpenseCount": prev_cnt,
@@ -526,6 +590,39 @@ def compute_analytics_summary(
         for cur in all_currencies
     ]
 
+    by_payment_method = [
+        {
+            "currency": cur,
+            "paymentMethod": pm,
+            "totalSpend": fmt_money(total_dec),
+            "count": pm_counts[(cur, pm)],
+        }
+        for (cur, pm), total_dec in sorted(
+            pm_sums.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), -kv[1], kv[0][1]),
+        )
+    ]
+
+    refunds_by_currency = [
+        {
+            "currency": cur,
+            "pendingAmount": fmt_money(pending_refund_amt[cur]),
+            "pendingCount": pending_refund_cnt[cur],
+            "overdueCount": overdue_refund_cnt[cur],
+            "refundedInPeriod": fmt_money(refunded_in_period[cur]),
+        }
+        for cur in all_currencies
+    ]
+    primary_cur = all_currencies[0]
+    refunds_summary = {
+        "currency": primary_cur,
+        "pendingAmount": fmt_money(pending_refund_amt[primary_cur]),
+        "pendingCount": pending_refund_cnt[primary_cur],
+        "overdueCount": overdue_refund_cnt[primary_cur],
+        "refundedInPeriod": fmt_money(refunded_in_period[primary_cur]),
+        "byCurrency": refunds_by_currency,
+    }
+
     return {
         "period": {"from": from_date, "to": to_date},
         "previousPeriod": {"from": prev_from, "to": prev_to},
@@ -549,6 +646,8 @@ def compute_analytics_summary(
         ),
         "byType": by_type,
         "reimbursableTotal": reimbursable_total,
+        "byPaymentMethod": by_payment_method,
+        "refunds": refunds_summary,
     }
 
 
@@ -578,8 +677,8 @@ def compute_gst_summary(
 
     for exp in included:
         cur = normalize_currency(exp.get("currency"))
-        total_dec = to_decimal(exp.get("total")) or Decimal("0")
-        tax_dec = to_decimal(exp.get("tax")) or Decimal("0")
+        total_dec = signed_expense_amount(exp, "total") or Decimal("0")
+        tax_dec = signed_expense_amount(exp, "tax") or Decimal("0")
         gstin = str(exp.get("gstin") or "").strip().upper()
         vname = str(exp.get("vendorName") or "Unknown").strip() or "Unknown"
         vkey = str(exp.get("vendorKey") or "").strip() or vname.lower()
@@ -673,7 +772,7 @@ def aggregate_expenses(
 
     for exp in items:
         cur = normalize_currency(exp.get("currency"))
-        amt = to_decimal(exp.get("total")) or Decimal("0")
+        amt = signed_expense_amount(exp, "total") or Decimal("0")
         inv_date = str(exp.get("invoiceDate") or "").strip()
 
         if group_by == "category":
@@ -760,12 +859,12 @@ def compare_expense_periods(
 
     for exp in items_a:
         cur = normalize_currency(exp.get("currency"))
-        sums_a[cur] += to_decimal(exp.get("total")) or Decimal("0")
+        sums_a[cur] += signed_expense_amount(exp, "total") or Decimal("0")
         cnts_a[cur] += 1
 
     for exp in items_b:
         cur = normalize_currency(exp.get("currency"))
-        sums_b[cur] += to_decimal(exp.get("total")) or Decimal("0")
+        sums_b[cur] += signed_expense_amount(exp, "total") or Decimal("0")
         cnts_b[cur] += 1
 
     currencies = sorted(set(sums_a.keys()) | set(sums_b.keys()), key=_currency_sort_key) or [DEFAULT_CURRENCY]
@@ -794,11 +893,11 @@ def compare_expense_periods(
         for exp in items_a:
             cur = normalize_currency(exp.get("currency"))
             lbl = str(exp.get("category" if group_by == "category" else "vendorName") or "Unknown").strip() or "Unknown"
-            grp_a[(cur, lbl)] += to_decimal(exp.get("total")) or Decimal("0")
+            grp_a[(cur, lbl)] += signed_expense_amount(exp, "total") or Decimal("0")
         for exp in items_b:
             cur = normalize_currency(exp.get("currency"))
             lbl = str(exp.get("category" if group_by == "category" else "vendorName") or "Unknown").strip() or "Unknown"
-            grp_b[(cur, lbl)] += to_decimal(exp.get("total")) or Decimal("0")
+            grp_b[(cur, lbl)] += signed_expense_amount(exp, "total") or Decimal("0")
         for cur, lbl in sorted(set(grp_a.keys()) | set(grp_b.keys()), key=lambda k: (_currency_sort_key(k[0]), -grp_a[k], k[1])):
             va = grp_a[(cur, lbl)]
             vb = grp_b[(cur, lbl)]
@@ -850,7 +949,7 @@ def compute_budget_statuses(
     cat_spent: dict[tuple[str, str], Decimal] = defaultdict(lambda: Decimal("0"))
     for exp in included:
         cur = normalize_currency(exp.get("currency"))
-        amt = to_decimal(exp.get("total")) or Decimal("0")
+        amt = signed_expense_amount(exp, "total") or Decimal("0")
         cat = str(exp.get("category") or "").strip() or "Uncategorised"
         total_spent[cur] += amt
         cat_spent[(cur, cat)] += amt

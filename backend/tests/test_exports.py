@@ -31,7 +31,7 @@ for p in (str(LAYER_PYTHON_DIR), str(EXPORT_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from exports_builder import build_csv_bytes, build_xlsx_bytes  # noqa: E402
+from exports_builder import build_csv_bytes, build_export_preview, build_xlsx_bytes  # noqa: E402
 
 
 def _load(name: str, path: Path) -> Any:
@@ -271,6 +271,9 @@ def test_xlsx_export_structure_formulas_string_safety_and_currency_separation() 
         "Client/Project",
         "Reimbursable",
         "Notes",
+        "Document type",
+        "Payment method",
+        "Refund status",
     ]
     # Notes starting with '=' must stay data_type == "s" in its own column
     notes_cells = [
@@ -513,3 +516,73 @@ def test_template_export_iam_and_lifecycle_scoping() -> None:
         assert "*" not in resources
     s3_stmt = next(s for s in stmts if s["Sid"] == "AllowWriteAndPresignExportsPrefixOnly")
     assert str(s3_stmt["Resource"]).endswith("/exports/*")
+
+
+def test_export_credit_note_negative_gst_register_and_preview_net_spend() -> None:
+    items = [
+        {
+            "userId": "u1",
+            "expenseId": "inv-1",
+            "invoiceDate": "2026-12-05",
+            "vendorName": "Flipkart",
+            "invoiceNumber": "INV-1",
+            "category": "Shopping",
+            "currency": "INR",
+            "taxableValue": Decimal("1000.00"),
+            "cgst": Decimal("90.00"),
+            "sgst": Decimal("90.00"),
+            "subtotal": Decimal("1000.00"),
+            "tax": Decimal("180.00"),
+            "total": Decimal("1180.00"),
+            "documentType": "INVOICE",
+            "paymentMethod": "CARD",
+            "refundStatus": "NONE",
+            "status": "CONFIRMED",
+        },
+        {
+            "userId": "u1",
+            "expenseId": "cn-1",
+            "invoiceDate": "2026-12-10",
+            "vendorName": "Flipkart",
+            "invoiceNumber": "CN-1",
+            "category": "Shopping",
+            "currency": "INR",
+            "taxableValue": Decimal("200.00"),
+            "cgst": Decimal("18.00"),
+            "sgst": Decimal("18.00"),
+            "subtotal": Decimal("200.00"),
+            "tax": Decimal("36.00"),
+            "total": Decimal("236.00"),
+            "documentType": "CREDIT_NOTE",
+            "paymentMethod": "CARD",
+            "refundStatus": "REFUNDED",
+            "status": "CONFIRMED",
+        },
+    ]
+
+    preview = build_export_preview(
+        items,
+        from_date="2026-12-01",
+        to_date="2026-12-31",
+        status_filter="CONFIRMED",
+        excluded_needs_review_count=0,
+        excluded_not_confirmed_count=0,
+    )
+    inr = preview["currencies"][0]
+    assert inr["totalSpend"] == "944.00"
+    assert inr["totalTax"] == "144.00"
+
+    wb = openpyxl.load_workbook(
+        io.BytesIO(build_xlsx_bytes(items, from_date="2026-12-01", to_date="2026-12-31", status_filter="CONFIRMED")),
+        data_only=False,
+    )
+    ws_gst = wb["GST register"]
+    # Credit note row (invoice CN-1) appears with negative taxable, CGST, SGST, and total
+    cn_rows = [r for r in range(2, ws_gst.max_row + 1) if ws_gst.cell(row=r, column=4).value == "CN-1"]
+    assert len(cn_rows) == 1
+    cn_row = cn_rows[0]
+    assert ws_gst.cell(row=cn_row, column=5).value == Decimal("-200.00")
+    assert ws_gst.cell(row=cn_row, column=6).value == Decimal("-18.00")
+    assert ws_gst.cell(row=cn_row, column=7).value == Decimal("-18.00")
+    assert ws_gst.cell(row=cn_row, column=10).value == Decimal("-236.00")
+    assert "CREDIT_NOTE" in str(ws_gst.cell(row=cn_row, column=12).value)

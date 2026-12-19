@@ -20,6 +20,7 @@ from organise import (
     validate_tags,
 )
 from parsing import parse_amount, parse_date
+from refunds import validate_payment_method
 
 DISALLOWED_VOICE_FIELDS = frozenset({"notes", "lineItems"})
 
@@ -443,6 +444,14 @@ EDITABLE_FIELDS: dict[str, EditableFieldSpec] = {
         description="Boolean reimbursable flag: 'true' or 'false'.",
         validator=lambda val, **_: parse_reimbursable_value(val),
         normalizer=lambda val, **_: parse_reimbursable_value(val),
+    ),
+    "paymentMethod": EditableFieldSpec(
+        name="paymentMethod",
+        field_type="enum",
+        schema_fields=("paymentMethod",),
+        description="Payment method: 'CASH', 'UPI', 'CARD', 'NETBANKING', 'WALLET', or 'UNKNOWN'.",
+        validator=lambda val, **_: validate_payment_method(val),
+        normalizer=lambda val, **_: validate_payment_method(val),
     ),
     "tags": EditableFieldSpec(
         name="tags",

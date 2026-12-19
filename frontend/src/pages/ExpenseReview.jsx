@@ -4,8 +4,11 @@ import {
   createWarrantyItem,
   getCategories,
   getExpenseDetail,
+  linkCreditNote,
   listWarrantyItems,
+  markRefundPending,
   recategorizeExpenses,
+  unlinkCreditNote,
   updateExpense,
 } from "../api/client";
 import CategoryBadge from "../components/CategoryBadge";
@@ -29,6 +32,8 @@ function toFormState(expense) {
     cess: expense?.cess ?? "",
     gstin: expense?.gstin ?? "",
     category: expense?.category ?? "",
+    documentType: expense?.documentType ?? "INVOICE",
+    paymentMethod: expense?.paymentMethod ?? "UNKNOWN",
     lineItems: (expense?.lineItems || []).map((item) => ({
       description: item.description ?? "",
       quantity: item.quantity ?? "",
@@ -69,6 +74,9 @@ export default function ExpenseReview({
   const [newWarrantyDesc, setNewWarrantyDesc] = useState("");
   const [newWarrantyMonths, setNewWarrantyMonths] = useState("");
   const [addingWarranty, setAddingWarranty] = useState(false);
+  const [refundExpectedByInput, setRefundExpectedByInput] = useState("");
+  const [refundBusy, setRefundBusy] = useState(false);
+  const [manualLinkId, setManualLinkId] = useState("");
   const [error, setError] = useState("");
   const [conflictMsg, setConflictMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
@@ -194,6 +202,8 @@ export default function ExpenseReview({
         igst: form.igst === "" ? null : String(form.igst).trim(),
         cess: form.cess === "" ? null : String(form.cess).trim(),
         gstin: form.gstin.trim() ? form.gstin.trim().toUpperCase() : null,
+        documentType: form.documentType || "INVOICE",
+        paymentMethod: form.paymentMethod || "UNKNOWN",
         lineItems: form.lineItems.map((item) => ({
           description: item.description.trim() || null,
           quantity: item.quantity === "" ? null : String(item.quantity).trim(),
@@ -578,6 +588,45 @@ export default function ExpenseReview({
                 </div>
               </div>
 
+              <div className="form-two-col">
+                <div className="field">
+                  <label htmlFor="review-documentType">Document Type</label>
+                  <select
+                    id="review-documentType"
+                    className="select-input"
+                    value={form.documentType}
+                    onChange={(e) => setField("documentType", e.target.value)}
+                  >
+                    <option value="INVOICE">INVOICE</option>
+                    <option value="CREDIT_NOTE">CREDIT_NOTE</option>
+                    <option value="RETURN">RETURN</option>
+                    <option value="OTHER">OTHER</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="review-paymentMethod">
+                    Payment Method{" "}
+                    {expense.paymentMethodSource && (
+                      <span className="source-tag">{expense.paymentMethodSource}</span>
+                    )}
+                  </label>
+                  <select
+                    id="review-paymentMethod"
+                    className="select-input"
+                    value={form.paymentMethod}
+                    onChange={(e) => setField("paymentMethod", e.target.value)}
+                  >
+                    <option value="UNKNOWN">UNKNOWN</option>
+                    <option value="UPI">UPI</option>
+                    <option value="CARD">CARD</option>
+                    <option value="NETBANKING">NETBANKING</option>
+                    <option value="WALLET">WALLET</option>
+                    <option value="CASH">CASH</option>
+                  </select>
+                </div>
+              </div>
+
               <div className="form-three-col">
                 <div className="field">
                   <label htmlFor="review-subtotal">Subtotal</label>
@@ -875,6 +924,215 @@ export default function ExpenseReview({
                 )}
               </div>
             </form>
+
+            <div style={{ marginTop: "1.5rem" }}>
+              <h4>Refund &amp; Credit Note Tracking</h4>
+              <div className="filter-chip-row" style={{ marginBottom: "0.65rem" }}>
+                <span className="source-tag">
+                  Refund status: <strong>{expense.refundStatus || "NONE"}</strong>
+                </span>
+                {expense.refundExpectedBy && (
+                  <span className="source-tag">Expected by: {expense.refundExpectedBy}</span>
+                )}
+                {Number(expense.refundedAmount || 0) > 0 && (
+                  <span className="source-tag">
+                    Refunded: {expense.currency || "INR"} {expense.refundedAmount}
+                  </span>
+                )}
+                {expense.linkedExpenseId && (
+                  <span className="badge badge-confirmed">
+                    Linked invoice: {expense.linkedExpenseId}
+                  </span>
+                )}
+              </div>
+
+              {(expense.documentType === "CREDIT_NOTE" || expense.documentType === "RETURN") ? (
+                <div className="insight-card" style={{ marginBottom: "0.75rem" }}>
+                  <strong>Possible Matches &amp; Linking</strong>
+                  {expense.linkedExpenseId ? (
+                    <div className="button-row" style={{ marginTop: "0.5rem", alignItems: "center" }}>
+                      <span>Linked to original invoice <code>{expense.linkedExpenseId}</code>.</span>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={refundBusy}
+                        onClick={async () => {
+                          setRefundBusy(true);
+                          setError("");
+                          try {
+                            const res = await unlinkCreditNote(expense.expenseId);
+                            setDetail((prev) => (prev ? { ...prev, expense: res.expense } : prev));
+                            setSuccessMsg("Unlinked credit note from original invoice.");
+                          } catch (err) {
+                            setError(err.message || "Failed to unlink credit note.");
+                          } finally {
+                            setRefundBusy(false);
+                          }
+                        }}
+                      >
+                        Unlink
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {(expense.suggestedMatches || []).length === 0 ? (
+                        <p className="muted" style={{ marginTop: "0.35rem" }}>
+                          No automatic invoice matches found yet.
+                        </p>
+                      ) : (
+                        <ul className="issue-list" style={{ marginTop: "0.35rem" }}>
+                          {expense.suggestedMatches.map((m) => (
+                            <li key={m.expenseId} style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+                              <span>
+                                <strong>{m.vendorName || m.expenseId}</strong> ({m.invoiceDate}, {expense.currency || "INR"} {m.total}, {m.score}% match) — {m.reason}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={refundBusy}
+                                onClick={async () => {
+                                  setRefundBusy(true);
+                                  setError("");
+                                  try {
+                                    const res = await linkCreditNote(expense.expenseId, m.expenseId);
+                                    setDetail((prev) => (prev ? { ...prev, expense: res.expense } : prev));
+                                    setSuccessMsg(`Linked credit note to invoice ${m.expenseId}.`);
+                                  } catch (err) {
+                                    setError(err.message || "Failed to link credit note.");
+                                  } finally {
+                                    setRefundBusy(false);
+                                  }
+                                }}
+                              >
+                                Link
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      <div className="button-row" style={{ marginTop: "0.5rem", alignItems: "center" }}>
+                        <input
+                          type="text"
+                          aria-label="Manual original invoice ID"
+                          placeholder="Or enter original expenseId..."
+                          value={manualLinkId}
+                          onChange={(e) => setManualLinkId(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={refundBusy || !manualLinkId.trim()}
+                          onClick={async () => {
+                            setRefundBusy(true);
+                            setError("");
+                            try {
+                              const res = await linkCreditNote(expense.expenseId, manualLinkId.trim());
+                              setManualLinkId("");
+                              setDetail((prev) => (prev ? { ...prev, expense: res.expense } : prev));
+                              setSuccessMsg("Linked credit note.");
+                            } catch (err) {
+                              setError(err.message || "Failed to link credit note.");
+                            } finally {
+                              setRefundBusy(false);
+                            }
+                          }}
+                        >
+                          Link ID
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center", marginBottom: "0.75rem" }}>
+                  <label htmlFor="refund-expected-by" className="muted" style={{ margin: 0 }}>
+                    Expected by:
+                  </label>
+                  <input
+                    id="refund-expected-by"
+                    type="date"
+                    className="select-input"
+                    value={refundExpectedByInput || expense.refundExpectedBy || ""}
+                    onChange={(e) => setRefundExpectedByInput(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={refundBusy}
+                    onClick={async () => {
+                      setRefundBusy(true);
+                      setError("");
+                      try {
+                        const res = await markRefundPending(expense.expenseId, {
+                          status: "PENDING",
+                          expectedBy: refundExpectedByInput || undefined,
+                          version: expense.version || 1,
+                        });
+                        setDetail((prev) => (prev ? { ...prev, expense: res.expense } : prev));
+                        setSuccessMsg(`Marked refund PENDING (expected ${res.expense.refundExpectedBy}).`);
+                      } catch (err) {
+                        if (err.status === 409) {
+                          setConflictMsg("Conflict (409): Reloaded latest expense.");
+                          await loadExpense();
+                        } else {
+                          setError(err.message || "Failed to mark pending refund.");
+                        }
+                      } finally {
+                        setRefundBusy(false);
+                      }
+                    }}
+                  >
+                    Pending refund
+                  </button>
+                  {expense.refundStatus === "PENDING" && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={refundBusy}
+                      onClick={async () => {
+                        setRefundBusy(true);
+                        setError("");
+                        try {
+                          const res = await updateExpense(expense.expenseId, {
+                            version: expense.version || 1,
+                            refundStatus: "REJECTED",
+                          });
+                          setDetail((prev) => (prev ? { ...prev, expense: res.expense } : prev));
+                          setSuccessMsg("Marked refund status as REJECTED.");
+                        } catch (err) {
+                          setError(err.message || "Failed to update refund status.");
+                        } finally {
+                          setRefundBusy(false);
+                        }
+                      }}
+                    >
+                      Mark Rejected
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {(expense.editHistory || []).some((e) =>
+                ["refundStatus", "refundExpectedBy", "refundedAmount", "linkedExpenseId"].includes(e.field)
+              ) && (
+                <div style={{ marginTop: "0.5rem" }}>
+                  <strong style={{ fontSize: "0.85rem" }}>Refund Timeline</strong>
+                  <ul className="history-list" style={{ marginTop: "0.25rem" }}>
+                    {expense.editHistory
+                      .filter((e) =>
+                        ["refundStatus", "refundExpectedBy", "refundedAmount", "linkedExpenseId"].includes(e.field)
+                      )
+                      .map((entry, idx) => (
+                        <li key={idx}>
+                          <code>{entry.field}</code>: <em>{String(entry.old ?? "—")}</em> &rarr;{" "}
+                          <strong>{String(entry.new ?? "—")}</strong>{" "}
+                          <span className="muted">({entry.timestamp})</span>
+                        </li>
+                      ))}
+                  </ul>
+                </div>
+              )}
+            </div>
 
             <div style={{ marginTop: "1.5rem" }}>
               <h4>Warranty Items ({warrantyItems.length})</h4>

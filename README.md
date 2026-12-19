@@ -279,3 +279,40 @@ Evaluate `42` utterances (English, romanised Hinglish, Devanagari Hindi, relativ
 ```
 It reports field-level accuracy, negative false-positive rate, per-locale breakdown, and token usage.
 
+---
+
+## Feature 4: Warranty Vault & Daily Reminders
+
+### 1. Pipeline & Storage
+- **State machine:** `... -> Validate -> Categorize -> Enrich -> SaveExpense -> CreateWarrantyItems -> MarkProcessed`. Both `Enrich` and `CreateWarrantyItems` catch errors and fall forward so enrichment never blocks saving an expense.
+- **Tables & GSIs:**
+  - `WarrantyItemsTable` (`userId`, `warrantyId`) with `ByExpiry` GSI (`status`, `expiresOn`; `status` hash-key trade-off documented for daily sweep).
+  - `UserPrefsTable` (`userId`, `email`, `reminderOptIn`), populated from Cognito JWT `email` on first `GET /me/prefs` (`Settings -> Reminders`).
+- **Printed vs. Suggested:**
+  - `Enrich` first runs curated English/Hindi/Hinglish durable keyword detection (`>= WarrantyMinAmount`, default `500`) and OCR warranty regex (`PRINTED`, snippet max `80` chars).
+  - Only ambiguous items call the LLM once batched (when `WarrantyLlmEnabled=true`, confidence `>= 0.7`, daily cap `WARRANTY_LLM_PER_USER_PER_DAY=50`) and are stored as `SUGGESTED` (`"Suggested, please verify"`).
+- **Proof Preservation:** Originals remain untouched under `uploads/`. `CreateWarrantyItems` creates an enhanced grayscale JPEG (`<= 3000px`, quality `88`) under `vault/{userId}/{receiptId}/enhanced.jpg` (PDFs and corrupt images gracefully skip enhancement). `vault/` has no S3 lifecycle expiration (deferred to account deletion).
+- **Reminders (09:00 IST):** EventBridge Scheduler (`ScheduleV2`, `cron(0 9 * * ? *)`, `Asia/Kolkata`) triggers `daily_reminders` to expire past-due items, create `WARRANTY_EXPIRING` insights (`WARNING` at `<= 7` days), and send email only when `SenderEmail` is non-empty and the user has opted in (SES `MessageRejected` degrades cleanly to `emailStatus=SES_REJECTED`).
+
+---
+
+## Feature 5: Refunds Tracker & Payment Method
+
+### 1. Deterministic Detection & Duplicate Safety
+- `Enrich` deterministically classifies `documentType` (`INVOICE`, `CREDIT_NOTE`, `RETURN`, `OTHER`) from OCR keywords & negative totals, and `paymentMethod` (`UPI`, `CARD`, `NETBANKING`, `WALLET`, `CASH`, or `UNKNOWN` on ambiguous/missing) — never overwriting `USER`-set values.
+- Credit notes/returns store positive magnitudes and append `documentType` into `dupHash` so a credit note never collides with its invoice while existing `INVOICE` hashes remain unchanged.
+- `paymentMethod` is registered in `editable_fields.py` for Speak-to-fix voice editing.
+
+### 2. Net Spend, Matching & Accounting Reconciliation
+- **Cash-basis Net Spend:** Dashboard, Budgets, Chat Tools, and GST Exports calculate `netSpend = grossSpend - creditNotesTotal` per currency (invoice-only `averageBill`). In the XLSX `GST register`, credit notes appear as negative rows with the `CREDIT_NOTE` flag so `=SUM` formulas reconcile identically with Dashboard `netSpend`.
+- **Refund Matching & Linking:** Credit notes automatically suggest up to 3 candidate invoices (`same/fuzzy vendorKey`, `credit <= original`, `0-90 days` after invoice, preferring `PENDING`). `POST /expenses/{creditId}/link` and `/unlink` use atomic DynamoDB `TransactWriteItems` with optimistic locking and over-refund `409` guards.
+
+### 3. Safe Enrich Backfill (Dry Run by Default)
+```powershell
+.\.venv\Scripts\python.exe scripts\backfill_enrich.py --user-id <COGNITO_SUB> --warranty --profile receipt-dev --region us-east-1
+```
+Add `--apply` only after inspecting the dry-run summary. USER-edited fields are never overwritten.
+
+### 4. New SAM Parameters (Features 4 & 5)
+- `WarrantyReminderDays` (default `15`), `WarrantyMinAmount` (default `500`), `WarrantyLlmEnabled` (`"true"`), `WarrantyLlmPerUserPerDay` (`50`), `RefundExpectedDays` (default `14`), `SenderEmail` (`""` disables email), `SesRegion` (`us-east-1`).
+

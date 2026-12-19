@@ -72,6 +72,11 @@ DEFAULT_WARRANTY_LLM_PER_USER_PER_DAY: int = 50
 DEFAULT_REFUND_EXPECTED_DAYS: int = 14
 WARRANTY_STATUSES: tuple[str, ...] = ("ACTIVE", "CLAIMED", "IGNORED", "EXPIRED")
 WARRANTY_SOURCES: tuple[str, ...] = ("PRINTED", "SUGGESTED", "USER")
+DOCUMENT_TYPES: tuple[str, ...] = ("INVOICE", "CREDIT_NOTE", "RETURN", "OTHER")
+CREDIT_DOCUMENT_TYPES: frozenset[str] = frozenset({"CREDIT_NOTE", "RETURN"})
+PAYMENT_METHODS: tuple[str, ...] = ("CASH", "UPI", "CARD", "NETBANKING", "WALLET", "UNKNOWN")
+PAYMENT_METHOD_SOURCES: tuple[str, ...] = ("PRINTED", "USER")
+REFUND_STATUSES: tuple[str, ...] = ("NONE", "PENDING", "PARTIAL", "REFUNDED", "REJECTED")
 
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
 SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")

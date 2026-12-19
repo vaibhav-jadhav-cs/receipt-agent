@@ -27,7 +27,10 @@ function hasExpensesUrlQuery() {
     params.has("tag") ||
     params.has("type") ||
     params.has("reimbursable") ||
-    params.has("missingTaxBreakup")
+    params.has("missingTaxBreakup") ||
+    params.has("documentType") ||
+    params.has("paymentMethod") ||
+    params.has("refundStatus")
   );
 }
 
