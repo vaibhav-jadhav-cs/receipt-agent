@@ -6,14 +6,24 @@ import {
   getCategories,
   getMyPrefs,
   listRules,
+  sendTestEmail,
   updateMyPrefs,
 } from "../api/client";
+
+const ALERT_TYPE_LABELS = [
+  { key: "WARRANTY_EXPIRING", label: "Warranty expiring within 7 days" },
+  { key: "REFUND_OVERDUE", label: "Refund overdue" },
+  { key: "BUDGET_EXCEEDED", label: "Budget exceeded (100%+)" },
+  { key: "POSSIBLE_DUPLICATE_PAYMENT", label: "Possible duplicate payment" },
+  { key: "PRICE_INCREASE", label: "Unit price increase above threshold" },
+];
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState("categories");
   const [categories, setCategories] = useState([]);
   const [rules, setRules] = useState([]);
   const [prefs, setPrefs] = useState(null);
+  const [emailConfig, setEmailConfig] = useState(null);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [reassignTarget, setReassignTarget] = useState({});
   const [pendingDeleteName, setPendingDeleteName] = useState("");
@@ -34,6 +44,7 @@ export default function Settings() {
       setCategories(catRes.categories || []);
       setRules(ruleRes.rules || []);
       if (prefsRes?.prefs) setPrefs(prefsRes.prefs);
+      if (prefsRes?.emailConfig) setEmailConfig(prefsRes.emailConfig);
     } catch (err) {
       setError(err.message || "Failed to load settings.");
     } finally {
@@ -288,36 +299,151 @@ export default function Settings() {
 
       {!loading && activeTab === "notifications" && (
         <div className="insight-card">
-          <h3 style={{ marginTop: 0 }}>Daily Reminder Emails (09:00 IST)</h3>
+          <h3 style={{ marginTop: 0 }}>Monthly Summary &amp; Daily Alert Digest</h3>
           <p className="muted">
-            When Amazon SES is enabled on this deployment, daily reminders for expiring warranties
-            and overdue refunds can also be emailed to your Cognito address ({prefs?.email || "not set"}).
-            In-app insights are always created regardless of email settings.
+            In-app insights and monthly reports are always saved in Receipt Agent. When Amazon SES
+            is enabled, emails go strictly to your Cognito-verified address (
+            <strong>{prefs?.email || "not set"}</strong>).
           </p>
-          <label className="checkbox-inline" htmlFor="prefs-reminder-optin">
-            <input
-              id="prefs-reminder-optin"
-              type="checkbox"
-              checked={prefs ? Boolean(prefs.reminderOptIn) : true}
-              disabled={busy}
-              onChange={async (e) => {
-                const nextVal = e.target.checked;
-                setBusy(true);
-                setError("");
-                setInfo("");
-                try {
-                  const res = await updateMyPrefs({ reminderOptIn: nextVal });
-                  setPrefs(res.prefs);
-                  setInfo(`Daily email reminders ${nextVal ? "enabled" : "disabled"}.`);
-                } catch (err) {
-                  setError(err.message || "Failed to update notification preferences.");
-                } finally {
-                  setBusy(false);
+
+          <div className="alert alert-info" role="status" style={{ marginBottom: "1rem" }}>
+            <div>
+              <strong>SES Status:</strong>{" "}
+              {emailConfig?.configured
+                ? `Configured (${emailConfig.sesRegion || "us-east-1"})`
+                : "Not configured (SenderEmail is empty — emails disabled, in-app active)"}
+            </div>
+            {prefs?.lastEmailStatus && (
+              <div style={{ marginTop: "0.25rem", fontSize: "0.85rem" }}>
+                <strong>Last delivery status:</strong> {prefs.lastEmailStatus}
+                {prefs.lastEmailAt ? ` at ${new Date(prefs.lastEmailAt).toLocaleString()}` : ""}
+              </div>
+            )}
+            <div style={{ marginTop: "0.25rem", fontSize: "0.82rem" }}>
+              Sandbox hint: in AWS SES Sandbox accounts, both sender and recipient emails must be
+              verified in the Amazon SES console before emails can be delivered.
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gap: "0.75rem", marginBottom: "1rem" }}>
+            <label className="checkbox-inline" htmlFor="prefs-monthly-optin">
+              <input
+                id="prefs-monthly-optin"
+                type="checkbox"
+                checked={prefs ? Boolean(prefs.monthlySummaryOptIn ?? true) : true}
+                disabled={busy}
+                onChange={async (e) => {
+                  const nextVal = e.target.checked;
+                  setBusy(true);
+                  setError("");
+                  setInfo("");
+                  try {
+                    const res = await updateMyPrefs({ monthlySummaryOptIn: nextVal });
+                    setPrefs(res.prefs);
+                    if (res.emailConfig) setEmailConfig(res.emailConfig);
+                    setInfo(`Monthly summary emails ${nextVal ? "enabled" : "disabled"}.`);
+                  } catch (err) {
+                    setError(err.message || "Failed to update notification preferences.");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              />
+              <span>Monthly summary email (1st of each month, 09:00 IST)</span>
+            </label>
+
+            <label className="checkbox-inline" htmlFor="prefs-digest-optin">
+              <input
+                id="prefs-digest-optin"
+                type="checkbox"
+                checked={prefs ? Boolean(prefs.alertDigestOptIn ?? prefs.reminderOptIn ?? true) : true}
+                disabled={busy}
+                onChange={async (e) => {
+                  const nextVal = e.target.checked;
+                  setBusy(true);
+                  setError("");
+                  setInfo("");
+                  try {
+                    const res = await updateMyPrefs({ alertDigestOptIn: nextVal });
+                    setPrefs(res.prefs);
+                    if (res.emailConfig) setEmailConfig(res.emailConfig);
+                    setInfo(`Daily alert digest ${nextVal ? "enabled" : "disabled"}.`);
+                  } catch (err) {
+                    setError(err.message || "Failed to update notification preferences.");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              />
+              <span>Daily alert digest (at most once per day at 09:00 IST, skipped when empty)</span>
+            </label>
+          </div>
+
+          <fieldset style={{ border: "1px solid #e5e7eb", borderRadius: "8px", padding: "0.75rem 1rem", marginBottom: "1rem" }}>
+            <legend style={{ fontWeight: 600, fontSize: "0.9rem" }}>Alert types included in daily digest</legend>
+            <div style={{ display: "grid", gap: "0.5rem" }}>
+              {ALERT_TYPE_LABELS.map((item) => {
+                const checked = prefs?.alertTypes ? Boolean(prefs.alertTypes[item.key] ?? true) : true;
+                return (
+                  <label key={item.key} className="checkbox-inline" htmlFor={`alert-type-${item.key}`}>
+                    <input
+                      id={`alert-type-${item.key}`}
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy}
+                      onChange={async (e) => {
+                        const nextChecked = e.target.checked;
+                        setBusy(true);
+                        setError("");
+                        setInfo("");
+                        try {
+                          const res = await updateMyPrefs({
+                            alertTypes: { [item.key]: nextChecked },
+                          });
+                          setPrefs(res.prefs);
+                          setInfo(`Updated '${item.label}' digest setting.`);
+                        } catch (err) {
+                          setError(err.message || "Failed to update alert type preference.");
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setError("");
+              setInfo("");
+              try {
+                const res = await sendTestEmail();
+                if (res.prefs) setPrefs(res.prefs);
+                if (res.emailConfig) setEmailConfig(res.emailConfig);
+                if (res.emailStatus === "SENT") {
+                  setInfo("Test email sent to your verified Cognito email address.");
+                } else if (res.emailStatus === "SES_REJECTED") {
+                  setError("SES rejected the test email (verify sender/recipient in SES sandbox).");
+                } else {
+                  setInfo(`Test email status: ${res.emailStatus}`);
                 }
-              }}
-            />
-            <span>Receive daily reminder emails when SES is enabled</span>
-          </label>
+              } catch (err) {
+                setError(err.message || "Failed to send test email.");
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? "Sending..." : "Send test email"}
+          </button>
         </div>
       )}
     </section>

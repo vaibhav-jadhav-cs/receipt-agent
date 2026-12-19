@@ -1,4 +1,4 @@
-"""Lambda handler for daily 09:00 IST scheduled job (warranty expiry & overdue refund reminders)."""
+"""Lambda handler for daily 09:00 IST scheduled job (insights + unified alert digest email)."""
 
 from __future__ import annotations
 
@@ -6,69 +6,34 @@ import os
 from datetime import date, timedelta
 from typing import Any
 
-import boto3
-from botocore.exceptions import ClientError
-
 from analytics import ist_today
 from config import (
-    get_expenses_table_name,
+    get_alert_price_increase_min_inr,
     get_insights_table_name,
     get_sender_email,
     get_ses_region,
-    get_user_prefs_table_name,
     get_warranty_items_table_name,
     get_warranty_reminder_days,
 )
 from db import (
-    get_user_prefs,
     query_expenses_by_date_range,
     query_warranty_items_by_expiry,
     record_warranty_reminder_sent,
+    scan_all_user_prefs,
     scan_distinct_expense_users,
     transition_warranty_expired,
     upsert_insight_preserving_dismissed,
 )
 from insights_engine import _detect_overdue_refunds
+from notify import send_daily_alert_digest_for_user, send_ses_email_safe
 from utils import get_logger, utc_now_iso
 
 logger = get_logger(__name__)
 
 
-def _get_ses_client(region: str) -> Any:
-    return boto3.client("ses", region_name=region)
-
-
-def _send_ses_email_safe(
-    *,
-    sender: str,
-    recipient: str,
-    subject: str,
-    body_text: str,
-    ses_region: str,
-    ses_client: Any | None = None,
-) -> str:
-    """
-    Send a plain-text reminder email via SES, returning an audit status string.
-    Handles SES sandbox/unverified MessageRejected gracefully without raising.
-    """
-    client = ses_client or _get_ses_client(ses_region)
-    try:
-        client.send_email(
-            Source=sender,
-            Destination={"ToAddresses": [recipient]},
-            Message={
-                "Subject": {"Data": subject, "Charset": "UTF-8"},
-                "Body": {"Text": {"Data": body_text, "Charset": "UTF-8"}},
-            },
-        )
-        return "SENT"
-    except ClientError as exc:
-        code = str(exc.response.get("Error", {}).get("Code") or "")
-        if code == "MessageRejected":
-            return "SES_REJECTED"
-        return f"SES_ERROR:{code or 'UNKNOWN'}"
-    except Exception:
-        return "SES_ERROR"
+def _send_ses_email_safe(**kwargs: Any) -> str:
+    """Backward-compatible alias delegating to notify.send_ses_email_safe."""
+    return send_ses_email_safe(**kwargs)
 
 
 def _stage_for_days_left(days_left: int, window_days: int) -> str | None:
@@ -84,12 +49,13 @@ def _stage_for_days_left(days_left: int, window_days: int) -> str | None:
 def _process_warranty_reminders(
     today_ist: date,
     now_iso: str,
-    *,
-    ses_client: Any | None = None,
 ) -> dict[str, int]:
+    """
+    Create in-app WARRANTY_EXPIRING insights and mark expired warranties.
+    Email delivery is consolidated into the unified daily alert digest for <=7d urgent items.
+    """
     warranty_table = get_warranty_items_table_name()
     insights_table = get_insights_table_name()
-    prefs_table = os.environ.get("USER_PREFS_TABLE", "").strip()
     window_days = get_warranty_reminder_days()
     cutoff = (today_ist + timedelta(days=window_days)).isoformat()
 
@@ -100,13 +66,9 @@ def _process_warranty_reminders(
     )
 
     sender = get_sender_email()
-    ses_region = get_ses_region()
-
     expired_count = 0
     reminded_count = 0
-    emailed_count = 0
     error_count = 0
-    prefs_cache: dict[str, dict[str, Any] | None] = {}
 
     for item in candidates:
         user_id = str(item.get("userId") or "")
@@ -159,30 +121,7 @@ def _process_warranty_reminders(
                 created_at=now_iso,
             )
 
-            email_status = "EMAIL_DISABLED"
-            if sender and prefs_table:
-                if user_id not in prefs_cache:
-                    prefs_cache[user_id] = get_user_prefs(prefs_table, user_id)
-                prefs = prefs_cache[user_id]
-                if not prefs or not bool(prefs.get("reminderOptIn", True)):
-                    email_status = "OPTED_OUT"
-                elif not prefs.get("email"):
-                    email_status = "NO_EMAIL"
-                else:
-                    email_status = _send_ses_email_safe(
-                        sender=sender,
-                        recipient=str(prefs["email"]),
-                        subject=f"Warranty expiring in {days_left} day(s): {item_desc}",
-                        body_text=(
-                            f"Your warranty for {item_desc} (vendor: {vendor}) expires on {expires_on_str}.\n"
-                            f"Log in to Receipt Agent to view or download your proof."
-                        ),
-                        ses_region=ses_region,
-                        ses_client=ses_client,
-                    )
-                    if email_status == "SENT":
-                        emailed_count += 1
-
+            email_status = "EMAIL_DISABLED" if not sender else ("QUEUED_FOR_DIGEST" if days_left <= 7 else "IN_APP_ONLY")
             record_warranty_reminder_sent(
                 warranty_table,
                 user_id,
@@ -203,32 +142,25 @@ def _process_warranty_reminders(
         "scanned": len(candidates),
         "expired": expired_count,
         "reminded": reminded_count,
-        "emailed": emailed_count,
+        "emailed": 0,
         "errors": error_count,
     }
 
 
-def _process_overdue_refunds(today_ist: date, now_iso: str, *, ses_client: Any | None = None) -> dict[str, int]:
-    """Create weekly REFUND_OVERDUE insights for pending refunds past refundExpectedBy and optionally email."""
+def _process_overdue_refunds(today_ist: date, now_iso: str) -> dict[str, int]:
+    """Create weekly REFUND_OVERDUE in-app insights; digest delivery happens in _process_daily_digests."""
     expenses_table = os.environ.get("EXPENSES_TABLE", "").strip()
     insights_table = get_insights_table_name()
-    prefs_table = os.environ.get("USER_PREFS_TABLE", "").strip()
     if not expenses_table:
-        return {"checkedUsers": 0, "overdueInsights": 0, "emailed": 0}
+        return {"checkedUsers": 0, "overdueInsights": 0}
 
-    sender = get_sender_email()
-    ses_region = get_ses_region()
     users = scan_distinct_expense_users(expenses_table)
     overdue_insights = 0
-    emailed = 0
 
     for uid in users:
         try:
             expenses = query_expenses_by_date_range(expenses_table, uid, raw=True)
             overdue_list = _detect_overdue_refunds(expenses, reference_date=today_ist)
-            if not overdue_list:
-                continue
-
             for ins in overdue_list:
                 upsert_insight_preserving_dismissed(
                     insights_table,
@@ -240,46 +172,82 @@ def _process_overdue_refunds(today_ist: date, now_iso: str, *, ses_client: Any |
                     created_at=now_iso,
                 )
                 overdue_insights += 1
-
-            if sender and prefs_table:
-                prefs = get_user_prefs(prefs_table, uid)
-                if prefs and bool(prefs.get("reminderOptIn", True)) and prefs.get("email"):
-                    summary_lines = [
-                        f"- {ins['data']['vendorName']}: {ins['data']['currency']} {ins['data']['amount']} (expected {ins['data']['expectedBy']})"
-                        for ins in overdue_list[:10]
-                    ]
-                    status = _send_ses_email_safe(
-                        sender=sender,
-                        recipient=str(prefs["email"]),
-                        subject=f"Overdue refund reminder: {len(overdue_list)} pending refund(s)",
-                        body_text="You have overdue pending refunds:\n\n" + "\n".join(summary_lines),
-                        ses_region=ses_region,
-                        ses_client=ses_client,
-                    )
-                    if status == "SENT":
-                        emailed += 1
         except Exception as exc:
             logger.warning(
                 "Error checking overdue refunds for user",
                 extra={"userId": uid, "errorType": type(exc).__name__},
             )
 
-    return {"checkedUsers": len(users), "overdueInsights": overdue_insights, "emailed": emailed}
+    return {"checkedUsers": len(users), "overdueInsights": overdue_insights}
 
 
-def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
-    """Run daily reminder sweep at 09:00 Asia/Kolkata."""
+def _process_daily_digests(
+    now_iso: str,
+    *,
+    ses_client: Any | None = None,
+) -> dict[str, int]:
+    """Send at most one consolidated alert digest email per opted-in user with unnotified alerts."""
+    prefs_table = os.environ.get("USER_PREFS_TABLE", "").strip()
+    insights_table = get_insights_table_name()
+    counters_table = os.environ.get("USAGE_COUNTERS_TABLE", "").strip()
+    sender = get_sender_email()
+    if not prefs_table or not sender:
+        return {"usersChecked": 0, "digestsSent": 0, "errors": 0}
+
+    all_prefs = scan_all_user_prefs(prefs_table)
+    digests_sent = 0
+    errors = 0
+    min_price_inr = get_alert_price_increase_min_inr()
+    ses_region = get_ses_region()
+
+    for pref in all_prefs:
+        uid = str(pref.get("userId") or "").strip()
+        if not uid:
+            continue
+        try:
+            res = send_daily_alert_digest_for_user(
+                uid,
+                now_iso=now_iso,
+                insights_table=insights_table,
+                prefs_table=prefs_table,
+                usage_counters_table=counters_table,
+                sender_email=sender,
+                ses_region=ses_region,
+                ses_client=ses_client,
+                price_increase_min_inr=min_price_inr,
+            )
+            if res.get("status") == "SENT":
+                digests_sent += 1
+        except Exception as exc:
+            errors += 1
+            logger.warning(
+                "Error delivering daily alert digest",
+                extra={"userId": uid, "errorType": type(exc).__name__},
+            )
+
+    return {"usersChecked": len(all_prefs), "digestsSent": digests_sent, "errors": errors}
+
+
+def lambda_handler(
+    event: dict[str, Any],
+    _context: Any,
+    *,
+    ses_client: Any | None = None,
+) -> dict[str, Any]:
+    """Run daily 09:00 Asia/Kolkata in-app insight generation and consolidated alert digest."""
     del event
     today_ist = ist_today()
     now_iso = utc_now_iso()
 
     warranty_stats = _process_warranty_reminders(today_ist, now_iso)
     refund_stats = _process_overdue_refunds(today_ist, now_iso)
+    digest_stats = _process_daily_digests(now_iso, ses_client=ses_client)
 
     summary = {
         "dateIST": today_ist.isoformat(),
         "warranty": warranty_stats,
         "refunds": refund_stats,
+        "digest": digest_stats,
     }
-    logger.info("Completed daily reminders run", extra=summary)
+    logger.info("Completed daily reminders & digest run", extra=summary)
     return summary

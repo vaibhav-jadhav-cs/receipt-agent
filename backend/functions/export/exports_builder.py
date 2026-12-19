@@ -20,6 +20,8 @@ from openpyxl.utils import get_column_letter
 
 from analytics import (
     _currency_sort_key,
+    fmt_indian_currency,
+    fmt_indian_number,
     fmt_money,
     is_credit_document,
     ist_now,
@@ -193,6 +195,7 @@ def build_export_preview(
             "currency": cur,
             "expenseCount": cur_counts[cur],
             "totalSpend": fmt_money(cur_spend[cur]),
+            "totalSpendFormatted": fmt_indian_currency(cur_spend[cur], cur),
             "totalTax": fmt_money(cur_tax[cur]),
             "totalTaxableValue": fmt_money(cur_taxable[cur]),
             "totalCgst": fmt_money(cur_cgst[cur]),

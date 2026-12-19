@@ -316,3 +316,28 @@ Add `--apply` only after inspecting the dry-run summary. USER-edited fields are 
 ### 4. New SAM Parameters (Features 4 & 5)
 - `WarrantyReminderDays` (default `15`), `WarrantyMinAmount` (default `500`), `WarrantyLlmEnabled` (`"true"`), `WarrantyLlmPerUserPerDay` (`50`), `RefundExpectedDays` (default `14`), `SenderEmail` (`""` disables email), `SesRegion` (`us-east-1`).
 
+---
+
+## Feature 6 & Feature 7: Price Memory, Monthly Summaries & Unified Alert Digest
+
+### Feature 6: Price Memory & Price Watch
+- **API:** `GET /prices/items`, `GET /prices/items/{itemKey}`, `PATCH /prices/items/{itemKey}` (`ignored`, `displayName`), `POST /prices/items/merge` (`dryRun` / apply)
+- **Normalisation (`item_key.py`):** Converts Devanagari/Hinglish grocery terms, extracts pack sizes (`pack of 6`) and base units (`kg` -> `g`, `L` -> `ml`), computes unit price per `100g` / `100ml` / `1 piece`, and skips line items whose `quantity * unitPrice` disagrees with line price beyond tolerance (`max(1.00, 1%)`).
+- **Safe non-merging rules:** Distinguishing variants (`Amul Taaza Milk` vs `Amul Gold Milk`, `Tata Salt` vs `Tata Salt Lite`) and differing base units (`g` vs `ml`) **never auto-merge**; merge explicitly via Price Watch.
+- **Caveats:** Price changes (`PRICE_INCREASE`, default `>= 5%` AND `>= INR 1.00`, `>= 7` days apart) and `CHEAPER_ELSEWHERE` insights may reflect promotions or pack changes and can be muted per item (`ignored=true`).
+- **Optional LLM normalisation:** Controlled by `PriceLlmEnabled` (default `"false"`).
+- **Local dry-run backfill (run manually only when desired):**
+  ```powershell
+  $env:AWS_PROFILE = "receipt-dev"
+  .\.venv\Scripts\python.exe scripts\backfill_prices.py --user-id <your-cognito-sub>
+  # Pass --apply after reviewing the summary
+  ```
+
+### Feature 7: Monthly Summary, Consolidated Alert Digest & SES Setup
+- **API:** `GET /reports/monthly`, `GET /reports/monthly?month=YYYY-MM`, `POST /reports/monthly/send?month=YYYY-MM`, `POST /me/prefs/test-email`
+- **Unified daily digest (09:00 IST):** Eligible unnotified insights (`WARRANTY_EXPIRING <= 7d`, `REFUND_OVERDUE`, `BUDGET_EXCEEDED`, `POSSIBLE_DUPLICATE_PAYMENT`, `PRICE_INCREASE >= AlertPriceIncreaseMinInr`) batch into **at most one** email per user per day (skipped when empty, tracks `notifiedAt`).
+- **Monthly summary (1st of month, 09:00 IST):** Uses the exact deterministic figures from `analytics.py` (reconciled with Dashboard & Excel export). Optional LLM narrative (`narrativeSource=AI`) validates every number against stats and falls back to `TEMPLATE` on any mismatch or failure.
+- **Amazon SES setup:** Verify your sender email identity (and recipient email addresses while in SES Sandbox) in Amazon SES (`us-east-1`), then pass `SenderEmail=<verified-sender>` when deploying. Leaving `SenderEmail` empty disables email while keeping in-app insights and Reports active.
+- **Added SAM parameters:** `PriceLlmEnabled` (`"false"`), `PriceLlmPerUserPerDay` (`50`), `PriceIncreasePercent` (`"5"`), `PriceIncreaseMinInr` (`"1.00"`), `FrontendBaseUrl` (`"http://localhost:5173"`), `AlertPriceIncreaseMinInr` (`"10.00"`).
+
+

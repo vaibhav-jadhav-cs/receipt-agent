@@ -117,6 +117,19 @@ DEFAULT_PRICE_NOISE_TOKENS: frozenset[str] = frozenset(
     }
 )
 
+# Feature 7: Monthly Summary & Alert Digest configuration
+DIGEST_ALERT_TYPES: tuple[str, ...] = (
+    "WARRANTY_EXPIRING",
+    "REFUND_OVERDUE",
+    "BUDGET_EXCEEDED",
+    "POSSIBLE_DUPLICATE_PAYMENT",
+    "PRICE_INCREASE",
+)
+DEFAULT_ALERT_PRICE_INCREASE_MIN_INR: Decimal = Decimal("10.00")
+MONTHLY_SEND_RATE_LIMIT_PER_DAY: int = 3
+TEST_EMAIL_RATE_LIMIT_PER_DAY: int = 3
+DEFAULT_FRONTEND_BASE_URL: str = "http://localhost:5173"
+
 # Registry of per-user DynamoDB tables (used for governance & future account deletion)
 USER_DATA_TABLE_REGISTRY: tuple[dict[str, str], ...] = (
     {"envVar": "RECEIPTS_TABLE", "logicalName": "Receipts", "pk": "userId", "sk": "receiptId"},
@@ -131,6 +144,7 @@ USER_DATA_TABLE_REGISTRY: tuple[dict[str, str], ...] = (
     {"envVar": "USER_PREFS_TABLE", "logicalName": "UserPrefs", "pk": "userId", "sk": ""},
     {"envVar": "PRICE_ITEMS_TABLE", "logicalName": "PriceItems", "pk": "userId", "sk": "itemKey"},
     {"envVar": "PRICE_OBSERVATIONS_TABLE", "logicalName": "PriceObservations", "pk": "userId", "sk": "obsKey"},
+    {"envVar": "MONTHLY_SUMMARIES_TABLE", "logicalName": "MonthlySummaries", "pk": "userId", "sk": "month"},
 )
 
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
@@ -527,3 +541,33 @@ def get_user_data_tables() -> list[dict[str, str]]:
         if name:
             configured.append({**entry, "tableName": name})
     return configured
+
+
+def get_monthly_summaries_table_name() -> str:
+    table_name = os.environ.get("MONTHLY_SUMMARIES_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("MONTHLY_SUMMARIES_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_frontend_base_url() -> str:
+    return (os.environ.get("FRONTEND_BASE_URL") or DEFAULT_FRONTEND_BASE_URL).strip().rstrip("/") or DEFAULT_FRONTEND_BASE_URL
+
+
+def get_alert_price_increase_min_inr() -> Decimal:
+    raw = os.environ.get(
+        "ALERT_PRICE_INCREASE_MIN_INR", str(DEFAULT_ALERT_PRICE_INCREASE_MIN_INR)
+    ).strip()
+    try:
+        val = Decimal(raw)
+        return val if val.is_finite() and val >= Decimal("0") else DEFAULT_ALERT_PRICE_INCREASE_MIN_INR
+    except InvalidOperation:
+        return DEFAULT_ALERT_PRICE_INCREASE_MIN_INR
+
+
+def get_monthly_summary_model_id() -> str:
+    return (
+        os.environ.get("MONTHLY_SUMMARY_MODEL_ID", "").strip()
+        or os.environ.get("CHAT_MODEL_ID", "").strip()
+        or os.environ.get("CATEGORIZER_MODEL_ID", "").strip()
+    )

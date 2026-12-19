@@ -390,17 +390,21 @@ def test_user_prefs_and_daily_reminders_ses_and_idempotency(monkeypatch: pytest.
     stats_repeat = daily_reminders_app._process_warranty_reminders(today, "2026-04-10T09:00:00Z")
     assert stats_repeat["reminded"] == 0
 
-    # Test 2: SES MessageRejected handled gracefully without crashing
-    w_tbl.put_item(Item={"userId": "u1", "warrantyId": "w-ses", "itemDescription": "Laptop", "vendorName": "Dell", "status": "ACTIVE", "expiresOn": (today + timedelta(days=12)).isoformat(), "version": 1, "remindersSent": {}})
+    # Test 2: Unified daily alert digest handles SES MessageRejected gracefully without crashing
+    w_tbl.put_item(Item={"userId": "u1", "warrantyId": "w-ses", "itemDescription": "Laptop", "vendorName": "Dell", "status": "ACTIVE", "expiresOn": (today + timedelta(days=3)).isoformat(), "version": 1, "remindersSent": {}})
     monkeypatch.setenv("SENDER_EMAIL", "verified@example.com")
 
     class _RejectSes:
         def send_email(self, **_kwargs: Any) -> None:
             raise ClientError({"Error": {"Code": "MessageRejected", "Message": "Email address is not verified"}}, "SendEmail")
 
-    stats_rej = daily_reminders_app._process_warranty_reminders(today, "2026-04-10T03:30:00Z", ses_client=_RejectSes())
-    assert stats_rej["reminded"] == 1 and stats_rej["emailed"] == 0
-    assert w_tbl.get_item(Key={"userId": "u1", "warrantyId": "w-ses"})["Item"]["emailStatus"] == "SES_REJECTED"
+    stats_ses_prep = daily_reminders_app._process_warranty_reminders(today, "2026-04-10T03:30:00Z")
+    assert stats_ses_prep["reminded"] == 1
+    assert w_tbl.get_item(Key={"userId": "u1", "warrantyId": "w-ses"})["Item"]["emailStatus"] == "QUEUED_FOR_DIGEST"
+    digest_rej = daily_reminders_app._process_daily_digests("2026-04-10T03:30:00Z", ses_client=_RejectSes())
+    assert digest_rej["digestsSent"] == 0
+    p_after = json.loads(user_prefs_app.lambda_handler(_api_event("GET", "/me/prefs", "u1", email="u1@example.com"), None)["body"])
+    assert p_after["prefs"]["lastEmailStatus"] == "SES_REJECTED"
 
 
 def test_asl_catch_paths_and_warranty_iam_least_privilege() -> None:

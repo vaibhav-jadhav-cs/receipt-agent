@@ -18,12 +18,17 @@ import Export from "./pages/Export";
 import Budgets from "./pages/Budgets";
 import Warranty from "./pages/Warranty";
 import PriceWatch from "./pages/PriceWatch";
+import Reports from "./pages/Reports";
 
-function hasExpensesUrlQuery() {
-  if (typeof window === "undefined") return false;
+function resolveInitialPage() {
+  if (typeof window === "undefined") return "dashboard";
   const params = new URLSearchParams(window.location.search);
-  return (
-    params.get("page") === "expenses" ||
+  const explicitPage = params.get("page");
+  if (explicitPage === "settings" || explicitPage === "reports" || explicitPage === "prices") {
+    return explicitPage;
+  }
+  if (
+    explicitPage === "expenses" ||
     params.has("q") ||
     params.has("tag") ||
     params.has("type") ||
@@ -32,15 +37,16 @@ function hasExpensesUrlQuery() {
     params.has("documentType") ||
     params.has("paymentMethod") ||
     params.has("refundStatus")
-  );
+  ) {
+    return "expenses";
+  }
+  return "dashboard";
 }
 
 export default function App() {
   const [user, setUser] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [activePage, setActivePage] = useState(() =>
-    hasExpensesUrlQuery() ? "expenses" : "dashboard"
-  );
+  const [activePage, setActivePage] = useState(resolveInitialPage);
   const [selectedReceiptId, setSelectedReceiptId] = useState("");
   const [selectedExpenseId, setSelectedExpenseId] = useState("");
   const [reviewQueueIds, setReviewQueueIds] = useState([]);
@@ -193,6 +199,13 @@ export default function App() {
               </button>
               <button
                 type="button"
+                className={`nav-btn ${activePage === "reports" ? "nav-btn-active" : ""}`}
+                onClick={() => setActivePage("reports")}
+              >
+                Reports
+              </button>
+              <button
+                type="button"
                 className={`nav-btn ${activePage === "export" ? "nav-btn-active" : ""}`}
                 onClick={() => setActivePage("export")}
               >
@@ -303,6 +316,8 @@ export default function App() {
           <Warranty onOpenExpense={openExpenseReview} />
         ) : activePage === "prices" ? (
           <PriceWatch onOpenExpense={openExpenseReview} />
+        ) : activePage === "reports" ? (
+          <Reports onOpenExport={() => setActivePage("export")} />
         ) : activePage === "gst" ? (
           <GstReport
             onOpenReview={openExpenseReview}

@@ -17,6 +17,7 @@ from botocore.exceptions import ClientError
 from config import (
     DEFAULT_BUDGET_ALERT_PERCENT,
     DEFAULT_CATEGORIES,
+    DIGEST_ALERT_TYPES,
     MAX_BUDGETS_PER_USER,
     MAX_EDIT_HISTORY_ENTRIES,
     MAX_SEARCH_SCAN_ITEMS,
@@ -552,6 +553,60 @@ def increment_daily_price_llm_counter(
         user_id,
         f"PRICE_LLM#{utc_date_str}",
         "priceLlmCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def increment_daily_digest_counter(
+    table_name: str,
+    user_id: str,
+    ist_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically enforce max digest emails per user per Asia/Kolkata day (default 1)."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"ALERT_DIGEST#{ist_date_str}",
+        "digestCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def increment_daily_monthly_send_counter(
+    table_name: str,
+    user_id: str,
+    ist_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically enforce max on-demand monthly report emails per user per day (default 3)."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"MONTHLY_SEND#{ist_date_str}",
+        "monthlySendCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def increment_daily_test_email_counter(
+    table_name: str,
+    user_id: str,
+    ist_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically enforce max test emails per user per day (default 3)."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"TEST_EMAIL#{ist_date_str}",
+        "testEmailCount",
         max_per_day,
         ttl_epoch,
     )
@@ -1399,12 +1454,49 @@ def increment_daily_warranty_llm_counter(
     )
 
 
+def default_alert_types() -> dict[str, bool]:
+    return {alert_type: True for alert_type in DIGEST_ALERT_TYPES}
+
+
+def _normalize_user_prefs(item: dict[str, Any]) -> dict[str, Any]:
+    serialized = serialize_dynamodb_item(item)
+    reminder_default = bool(serialized.get("reminderOptIn", True))
+    serialized.setdefault("reminderOptIn", reminder_default)
+    serialized.setdefault("monthlySummaryOptIn", True)
+    serialized.setdefault("alertDigestOptIn", reminder_default)
+    raw_types = serialized.get("alertTypes")
+    merged_types = default_alert_types()
+    if isinstance(raw_types, dict):
+        for k in DIGEST_ALERT_TYPES:
+            if k in raw_types:
+                merged_types[k] = bool(raw_types[k])
+    serialized["alertTypes"] = merged_types
+    serialized.setdefault("lastEmailStatus", None)
+    serialized.setdefault("lastEmailAt", None)
+    return serialized
+
+
 def get_user_prefs(table_name: str, user_id: str) -> dict[str, Any] | None:
-    """Fetch a user's preference record, or None if not yet created."""
+    """Fetch a user's preference record normalized with Feature 7 defaults, or None."""
     table = get_dynamodb_resource().Table(table_name)
     resp = table.get_item(Key={"userId": user_id})
     item = resp.get("Item")
-    return serialize_dynamodb_item(item) if item else None
+    return _normalize_user_prefs(item) if item else None
+
+
+def scan_all_user_prefs(table_name: str) -> list[dict[str, Any]]:
+    """Paginated scan of all UserPrefs rows for scheduled monthly summary / digest sweeps."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    scan_kwargs: dict[str, Any] = {}
+    while True:
+        resp = table.scan(**scan_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        scan_kwargs["ExclusiveStartKey"] = last_key
+    return [_normalize_user_prefs(it) for it in items]
 
 
 def ensure_user_prefs(
@@ -1415,14 +1507,17 @@ def ensure_user_prefs(
     now_iso: str,
 ) -> dict[str, Any]:
     """
-    Idempotently create a UserPrefs record (`reminderOptIn=True` by default) and
-    populate `email` from JWT claims if missing.
+    Idempotently create a UserPrefs record with opt-in defaults and populate
+    `email` from JWT claims if missing or updated.
     """
     table = get_dynamodb_resource().Table(table_name)
     item: dict[str, Any] = {
         "userId": user_id,
         "email": email,
         "reminderOptIn": True,
+        "monthlySummaryOptIn": True,
+        "alertDigestOptIn": True,
+        "alertTypes": default_alert_types(),
         "createdAt": now_iso,
         "updatedAt": now_iso,
     }
@@ -1431,22 +1526,22 @@ def ensure_user_prefs(
             Item=sanitize_for_dynamodb(item),
             ConditionExpression="attribute_not_exists(userId)",
         )
-        return serialize_dynamodb_item(item)
+        return _normalize_user_prefs(item)
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
 
     existing = get_user_prefs(table_name, user_id)
     if existing is None:
-        return serialize_dynamodb_item(item)
-    if email and not existing.get("email"):
+        return _normalize_user_prefs(item)
+    if email and existing.get("email") != email and not existing.get("email"):
         resp = table.update_item(
             Key={"userId": user_id},
             UpdateExpression="SET email = :email, updatedAt = :now",
             ExpressionAttributeValues={":email": email, ":now": now_iso},
             ReturnValues="ALL_NEW",
         )
-        return serialize_dynamodb_item(resp["Attributes"])
+        return _normalize_user_prefs(resp["Attributes"])
     return existing
 
 
@@ -1454,24 +1549,65 @@ def update_user_prefs(
     table_name: str,
     user_id: str,
     *,
-    reminder_opt_in: bool,
+    reminder_opt_in: bool | None = None,
+    monthly_summary_opt_in: bool | None = None,
+    alert_digest_opt_in: bool | None = None,
+    alert_types: dict[str, bool] | None = None,
     email: str | None = None,
     now_iso: str,
 ) -> dict[str, Any]:
-    """Update reminderOptIn (and populate email if present/missing)."""
+    """Update notification preferences cleanly (email only comes from JWT claims)."""
     table = get_dynamodb_resource().Table(table_name)
-    expr = "SET reminderOptIn = :opt, updatedAt = :now, createdAt = if_not_exists(createdAt, :now)"
-    values: dict[str, Any] = {":opt": bool(reminder_opt_in), ":now": now_iso}
+    set_parts = ["updatedAt = :now", "createdAt = if_not_exists(createdAt, :now)"]
+    values: dict[str, Any] = {":now": now_iso}
+    if reminder_opt_in is not None:
+        set_parts.append("reminderOptIn = :ropt")
+        values[":ropt"] = bool(reminder_opt_in)
+    if monthly_summary_opt_in is not None:
+        set_parts.append("monthlySummaryOptIn = :mopt")
+        values[":mopt"] = bool(monthly_summary_opt_in)
+    if alert_digest_opt_in is not None:
+        set_parts.append("alertDigestOptIn = :aopt")
+        values[":aopt"] = bool(alert_digest_opt_in)
+        if reminder_opt_in is None:
+            set_parts.append("reminderOptIn = :ropt_sync")
+            values[":ropt_sync"] = bool(alert_digest_opt_in)
+    if alert_types is not None:
+        set_parts.append("alertTypes = :atypes")
+        values[":atypes"] = {k: bool(alert_types[k]) for k in DIGEST_ALERT_TYPES if k in alert_types}
     if email:
-        expr += ", email = :email"
+        set_parts.append("email = :email")
         values[":email"] = email
+
     resp = table.update_item(
         Key={"userId": user_id},
-        UpdateExpression=expr,
+        UpdateExpression="SET " + ", ".join(set_parts),
         ExpressionAttributeValues=values,
         ReturnValues="ALL_NEW",
     )
-    return serialize_dynamodb_item(resp["Attributes"])
+    return _normalize_user_prefs(resp["Attributes"])
+
+
+def record_user_email_status(
+    table_name: str,
+    user_id: str,
+    *,
+    status: str,
+    sent_at: str,
+    last_digest_date: str | None = None,
+) -> None:
+    """Audit last SES outcome (`SENT`, `SES_REJECTED`, etc.) on UserPrefs."""
+    table = get_dynamodb_resource().Table(table_name)
+    expr = "SET lastEmailStatus = :st, lastEmailAt = :at, updatedAt = :at"
+    vals: dict[str, Any] = {":st": status, ":at": sent_at}
+    if last_digest_date:
+        expr += ", lastDigestDate = :ldd"
+        vals[":ldd"] = last_digest_date
+    table.update_item(
+        Key={"userId": user_id},
+        UpdateExpression=expr,
+        ExpressionAttributeValues=vals,
+    )
 
 
 def put_warranty_item_if_not_exists(table_name: str, item: dict[str, Any]) -> bool:
@@ -1986,3 +2122,148 @@ def batch_write_price_observations(
             raise RuntimeError(f"Failed to batch write {remaining} unprocessed price observation(s).")
         processed += len(chunk)
     return processed
+
+
+# ---------------------------------------------------------------------------
+# Feature 7: Insights notifiedAt tracking & MonthlySummaries persistence
+# ---------------------------------------------------------------------------
+
+
+def mark_insights_notified(
+    table_name: str,
+    user_id: str,
+    insight_ids: list[str],
+    notified_at: str,
+) -> int:
+    """Record `notifiedAt` on each included insight so digests never repeat the same alert."""
+    if not insight_ids:
+        return 0
+    table = get_dynamodb_resource().Table(table_name)
+    count = 0
+    for iid in dict.fromkeys(str(x) for x in insight_ids if x):
+        try:
+            table.update_item(
+                Key={"userId": user_id, "insightId": iid},
+                UpdateExpression="SET notifiedAt = if_not_exists(notifiedAt, :at), updatedAt = :at",
+                ConditionExpression="attribute_exists(insightId)",
+                ExpressionAttributeValues={":at": notified_at},
+            )
+            count += 1
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+    return count
+
+
+def get_monthly_summary(
+    table_name: str,
+    user_id: str,
+    month: str,
+) -> dict[str, Any] | None:
+    """Fetch a stored MonthlySummaries record for `(userId, month)`."""
+    table = get_dynamodb_resource().Table(table_name)
+    resp = table.get_item(Key={"userId": user_id, "month": month})
+    item = resp.get("Item")
+    return serialize_dynamodb_item(item) if item else None
+
+
+def query_monthly_summaries_by_user(
+    table_name: str,
+    user_id: str,
+) -> list[dict[str, Any]]:
+    """Query all MonthlySummaries stored for `user_id`, sorted newest month first."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {
+        "KeyConditionExpression": Key("userId").eq(user_id),
+        "ScanIndexForward": False,
+    }
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    return [serialize_dynamodb_item(it) for it in items]
+
+
+def put_monthly_summary_if_not_exists(
+    table_name: str,
+    summary_item: dict[str, Any],
+) -> bool:
+    """Idempotently store a MonthlySummaries record without overwriting an existing one."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.put_item(
+            Item=sanitize_for_dynamodb(summary_item),
+            ConditionExpression="attribute_not_exists(#m)",
+            ExpressionAttributeNames={"#m": "month"},
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def upsert_monthly_summary(
+    table_name: str,
+    summary_item: dict[str, Any],
+) -> None:
+    """Store or refresh a MonthlySummaries record while preserving existing `emailSentAt`."""
+    table = get_dynamodb_resource().Table(table_name)
+    existing = get_monthly_summary(
+        table_name,
+        str(summary_item["userId"]),
+        str(summary_item["month"]),
+    )
+    payload = dict(summary_item)
+    if existing and existing.get("emailSentAt") and "emailSentAt" not in payload:
+        payload["emailSentAt"] = existing["emailSentAt"]
+    if existing and existing.get("emailStatus") and "emailStatus" not in payload:
+        payload["emailStatus"] = existing["emailStatus"]
+    table.put_item(Item=sanitize_for_dynamodb(payload))
+
+
+def claim_monthly_summary_email_send(
+    table_name: str,
+    user_id: str,
+    month: str,
+    sent_at: str,
+) -> bool:
+    """
+    Atomically claim the scheduled monthly email send for `(userId, month)` using
+    `attribute_not_exists(emailSentAt)` so concurrent/duplicate scheduler runs send once.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        table.update_item(
+            Key={"userId": user_id, "month": month},
+            UpdateExpression="SET emailSentAt = :at, emailStatus = :claiming, updatedAt = :at",
+            ConditionExpression="attribute_exists(#m) AND attribute_not_exists(emailSentAt)",
+            ExpressionAttributeNames={"#m": "month"},
+            ExpressionAttributeValues={":at": sent_at, ":claiming": "SENDING"},
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def record_monthly_summary_email_outcome(
+    table_name: str,
+    user_id: str,
+    month: str,
+    *,
+    email_status: str,
+    sent_at: str,
+) -> None:
+    """Record SES delivery status on the MonthlySummaries item."""
+    table = get_dynamodb_resource().Table(table_name)
+    table.update_item(
+        Key={"userId": user_id, "month": month},
+        UpdateExpression="SET emailStatus = :st, lastEmailAt = :at, updatedAt = :at",
+        ExpressionAttributeValues={":st": email_status, ":at": sent_at},
+    )

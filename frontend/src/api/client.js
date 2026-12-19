@@ -368,6 +368,23 @@ export async function mergePriceItems({ sourceKeys, targetKey, dryRun = true }) 
   });
 }
 
+export async function sendTestEmail() {
+  return apiFetch("/me/prefs/test-email", { method: "POST" });
+}
+
+export async function getMonthlyReports() {
+  return apiFetch("/reports/monthly", { method: "GET" });
+}
+
+export async function getMonthlyReport(month) {
+  return apiFetch(`/reports/monthly?month=${encodeURIComponent(month)}`, { method: "GET" });
+}
+
+export async function sendMonthlyReportNow(month) {
+  const qs = month ? `?month=${encodeURIComponent(month)}` : "";
+  return apiFetch(`/reports/monthly/send${qs}`, { method: "POST" });
+}
+
 export function uploadFileToS3(uploadUrl, file, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();

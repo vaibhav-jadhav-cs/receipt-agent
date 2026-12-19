@@ -65,6 +65,46 @@ def fmt_money(val: Decimal) -> str:
     return format(val.quantize(_QUANT_2DP, rounding=ROUND_HALF_UP), "f")
 
 
+def fmt_indian_number(val: Any) -> str:
+    """
+    Format a numeric/Decimal value using Indian digit grouping (e.g. 1,23,456.50).
+    Shared across Excel exports, monthly summaries, and alert emails.
+    """
+    dec = to_decimal(val)
+    if dec is None:
+        return "0.00"
+    q = dec.quantize(_QUANT_2DP, rounding=ROUND_HALF_UP)
+    neg = q < Decimal("0")
+    q_abs = abs(q)
+    whole_str, frac_str = format(q_abs, "f").split(".")
+    if len(whole_str) > 3:
+        last3 = whole_str[-3:]
+        head = whole_str[:-3]
+        groups: list[str] = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        grouped_whole = ",".join(groups) + "," + last3
+    else:
+        grouped_whole = whole_str
+    prefix = "-" if neg else ""
+    return f"{prefix}{grouped_whole}.{frac_str}"
+
+
+def fmt_indian_currency(val: Any, currency: str = DEFAULT_CURRENCY) -> str:
+    """Format currency amount using Indian digit grouping when INR (or plain 2dp commas otherwise)."""
+    cur = normalize_currency(currency)
+    if cur == "INR":
+        return f"INR {fmt_indian_number(val)}"
+    dec = to_decimal(val)
+    if dec is None:
+        return f"{cur} 0.00"
+    q = dec.quantize(_QUANT_2DP, rounding=ROUND_HALF_UP)
+    return f"{cur} {q:,.2f}"
+
+
 def is_credit_document(doc: dict[str, Any] | None) -> bool:
     """Return True if documentType is CREDIT_NOTE or RETURN."""
     if not isinstance(doc, dict):

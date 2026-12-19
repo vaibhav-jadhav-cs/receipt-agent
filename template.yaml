@@ -126,6 +126,16 @@ Parameters:
     Default: "1.00"
     Description: Minimum absolute unit price increase (INR) before raising a PRICE_INCREASE insight.
 
+  FrontendBaseUrl:
+    Type: String
+    Default: http://localhost:5173
+    Description: Public base URL of the frontend app used in email notification footer links.
+
+  AlertPriceIncreaseMinInr:
+    Type: String
+    Default: "10.00"
+    Description: Minimum rupee impact required for a PRICE_INCREASE insight to appear in the daily email digest.
+
   SenderEmail:
     Type: String
     Default: ""
@@ -542,6 +552,24 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: KEYS_ONLY
+
+  MonthlySummariesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-monthly-summaries"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: month
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: month
+          KeyType: RANGE
 
   # ---------------------------------------------------------------------------
   # Authentication: Amazon Cognito User Pool & App Client (no client secret)
@@ -1202,10 +1230,14 @@ Resources:
     Properties:
       FunctionName: !Sub "receipt-agent-${Environment}-user-prefs"
       CodeUri: backend/functions/user_prefs/
-      Description: Read and update authenticated user notification preferences and JWT email.
+      Description: Read and update authenticated user notification preferences, JWT email, and test email.
       Environment:
         Variables:
           USER_PREFS_TABLE: !Ref UserPrefsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          SENDER_EMAIL: !Ref SenderEmail
+          SES_REGION: !Ref SesRegion
+          FRONTEND_BASE_URL: !Ref FrontendBaseUrl
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1216,6 +1248,22 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowRateLimitTestEmail
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - !If
+              - HasSenderEmail
+              - Sid: AllowSendTestEmailViaSesScoped
+                Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: !Sub "arn:${AWS::Partition}:ses:${SesRegion}:${AWS::AccountId}:identity/${SenderEmail}"
+                Condition:
+                  StringEquals:
+                    ses:FromAddress: !Ref SenderEmail
+              - !Ref "AWS::NoValue"
       Events:
         GetMyPrefs:
           Type: HttpApi
@@ -1229,6 +1277,12 @@ Resources:
             ApiId: !Ref ReceiptApi
             Path: /me/prefs
             Method: PUT
+        PostTestEmail:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/prefs/test-email
+            Method: POST
 
   WarrantyApiFunction:
     Type: AWS::Serverless::Function
@@ -1310,16 +1364,19 @@ Resources:
       CodeUri: backend/functions/daily_reminders/
       Timeout: 60
       MemorySize: 512
-      Description: Daily 09:00 Asia/Kolkata reminder job for expiring warranties and overdue refunds.
+      Description: Daily 09:00 Asia/Kolkata insights sweep and single alert digest email per user.
       Environment:
         Variables:
           WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
           INSIGHTS_TABLE: !Ref InsightsTable
           USER_PREFS_TABLE: !Ref UserPrefsTable
           EXPENSES_TABLE: !Ref ExpensesTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
           WARRANTY_REMINDER_DAYS: !Ref WarrantyReminderDays
+          ALERT_PRICE_INCREASE_MIN_INR: !Ref AlertPriceIncreaseMinInr
           SENDER_EMAIL: !Ref SenderEmail
           SES_REGION: !Ref SesRegion
+          FRONTEND_BASE_URL: !Ref FrontendBaseUrl
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1331,16 +1388,24 @@ Resources:
               Resource:
                 - !GetAtt WarrantyItemsTable.Arn
                 - !Sub "${WarrantyItemsTable.Arn}/index/ByExpiry"
-            - Sid: AllowUpsertReminderInsights
+            - Sid: AllowReadWriteAndTrackNotifiedInsights
               Effect: Allow
               Action:
+                - dynamodb:Query
                 - dynamodb:UpdateItem
               Resource: !GetAtt InsightsTable.Arn
-            - Sid: AllowReadUserPrefsForEmailOptIn
+            - Sid: AllowReadScanAndAuditUserPrefs
               Effect: Allow
               Action:
                 - dynamodb:GetItem
+                - dynamodb:Scan
+                - dynamodb:UpdateItem
               Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowEnforceOneDigestPerUserPerDay
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
             - Sid: AllowQueryExpensesForOverdueRefunds
               Effect: Allow
               Action:
@@ -1351,13 +1416,14 @@ Resources:
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
             - !If
               - HasSenderEmail
-              - Sid: AllowSendReminderEmailsViaSes
+              - Sid: AllowSendDigestEmailsViaSesScoped
                 Effect: Allow
                 Action:
                   - ses:SendEmail
-                  - ses:SendRawEmail
-                # SES verified identity scoping uses '*' or identity ARN depending on account config; condition limits to HasSenderEmail.
-                Resource: "*"
+                Resource: !Sub "arn:${AWS::Partition}:ses:${SesRegion}:${AWS::AccountId}:identity/${SenderEmail}"
+                Condition:
+                  StringEquals:
+                    ses:FromAddress: !Ref SenderEmail
               - !Ref "AWS::NoValue"
       Events:
         DailyIstMorningSchedule:
@@ -1365,7 +1431,133 @@ Resources:
           Properties:
             ScheduleExpression: "cron(0 9 * * ? *)"
             ScheduleExpressionTimezone: "Asia/Kolkata"
-            Description: Trigger daily warranty expiry and overdue refund reminders at 09:00 IST.
+            Description: Trigger daily insights & consolidated alert digest at 09:00 IST.
+
+  MonthlySummaryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-monthly-summary"
+      CodeUri: backend/functions/monthly_summary/
+      Timeout: 60
+      MemorySize: 512
+      Layers:
+        - !Ref StrandsLayer
+      Description: Monthly financial & tax summary scheduler (1st 09:00 IST) and /reports/monthly API.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+          MONTHLY_SUMMARIES_TABLE: !Ref MonthlySummariesTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          BUDGETS_TABLE: !Ref BudgetsTable
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          PRICE_ITEMS_TABLE: !Ref PriceItemsTable
+          PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
+          INSIGHTS_TABLE: !Ref InsightsTable
+          SENDER_EMAIL: !Ref SenderEmail
+          SES_REGION: !Ref SesRegion
+          FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+          CATEGORIZER_MODEL_ID: !Ref CategorizerModelId
+          CHAT_MODEL_ID: !Ref ChatModelId
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowQueryAndScanExpensesForMonthlySummary
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:Scan
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowManageMonthlySummaries
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource: !GetAtt MonthlySummariesTable.Arn
+            - Sid: AllowReadScanAndUpdateUserPrefs
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Scan
+              Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowReadSupportingTablesForSummary
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BudgetsTable.Arn
+                - !GetAtt WarrantyItemsTable.Arn
+                - !GetAtt PriceItemsTable.Arn
+                - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt InsightsTable.Arn
+            - Sid: AllowRateLimitOnDemandMonthlySend
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowInvokeNarrativeModel
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # Supports direct foundation models and cross-region inference profiles.
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ChatModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/*"
+            - Sid: AllowReadGeminiApiKeyFromSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - !If
+              - HasGeminiKmsKey
+              - Sid: AllowDecryptCustomGeminiKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !Ref GeminiApiKeyKmsKeyArn
+              - !Ref "AWS::NoValue"
+            - !If
+              - HasSenderEmail
+              - Sid: AllowSendMonthlySummaryViaSesScoped
+                Effect: Allow
+                Action:
+                  - ses:SendEmail
+                Resource: !Sub "arn:${AWS::Partition}:ses:${SesRegion}:${AWS::AccountId}:identity/${SenderEmail}"
+                Condition:
+                  StringEquals:
+                    ses:FromAddress: !Ref SenderEmail
+              - !Ref "AWS::NoValue"
+      Events:
+        MonthlyIstMorningSchedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: "cron(0 9 1 * ? *)"
+            ScheduleExpressionTimezone: "Asia/Kolkata"
+            Description: Trigger previous-month summary generation and email on the 1st of each month at 09:00 IST.
+        ListOrGetMonthlyReports:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /reports/monthly
+            Method: GET
+        SendMonthlyReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /reports/monthly/send
+            Method: POST
 
   ComputeInsightsFunction:
     Type: AWS::Serverless::Function
@@ -2125,6 +2317,10 @@ Outputs:
   PriceObservationsTableName:
     Description: DynamoDB PriceObservations table name
     Value: !Ref PriceObservationsTable
+
+  MonthlySummariesTableName:
+    Description: DynamoDB MonthlySummaries table name
+    Value: !Ref MonthlySummariesTable
 
   Region:
     Description: AWS deployment region
