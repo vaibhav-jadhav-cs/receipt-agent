@@ -1,10 +1,19 @@
 import { useState } from "react";
-import { confirmSignUp, resendSignUpCode, signIn, signUp } from "aws-amplify/auth";
+import {
+  confirmResetPassword,
+  confirmSignUp,
+  resendSignUpCode,
+  resetPassword,
+  signIn,
+  signUp,
+} from "aws-amplify/auth";
 
 export default function Login({ onAuthSuccess }) {
-  const [mode, setMode] = useState("signin"); // "signin" | "signup" | "confirm"
+  // "signin" | "signup" | "confirm" | "forgot_request" | "forgot_confirm"
+  const [mode, setMode] = useState("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -109,6 +118,58 @@ export default function Login({ onAuthSuccess }) {
     }
   }
 
+  async function handleRequestReset(event) {
+    event.preventDefault();
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setError("Enter your email address first.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setInfo("");
+    try {
+      const output = await resetPassword({ username: trimmedEmail });
+      const step = output?.nextStep?.resetPasswordStep;
+      if (step === "CONFIRM_RESET_PASSWORD_WITH_CODE") {
+        setMode("forgot_confirm");
+        setCode("");
+        setNewPassword("");
+        setInfo("Check your email for the verification code, then enter a new password below.");
+      } else if (step === "DONE") {
+        setMode("signin");
+        setInfo("Password reset complete. You can now sign in.");
+      }
+    } catch (err) {
+      setError(err.message || "Could not start password reset.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleConfirmReset(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    setInfo("");
+    try {
+      await confirmResetPassword({
+        username: email.trim(),
+        confirmationCode: code.trim(),
+        newPassword,
+      });
+      setMode("signin");
+      setCode("");
+      setNewPassword("");
+      setPassword("");
+      setInfo("Password reset! You can now sign in with your new password.");
+    } catch (err) {
+      setError(err.message || "Password reset failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="auth-card card">
       <div className="tab-row">
@@ -165,6 +226,113 @@ export default function Login({ onAuthSuccess }) {
           <button type="submit" className="btn btn-primary" disabled={busy}>
             {busy ? "Signing in..." : "Sign In"}
           </button>
+          <div className="button-row" style={{ justifyContent: "flex-end" }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={busy}
+              onClick={() => switchMode("forgot_request")}
+            >
+              Forgot password?
+            </button>
+          </div>
+        </form>
+      )}
+
+      {mode === "forgot_request" && (
+        <form onSubmit={handleRequestReset} className="form-stack">
+          <h3 style={{ margin: "0 0 0.25rem" }}>Reset your password</h3>
+          <p className="helper-text" style={{ marginTop: 0 }}>
+            Enter your account email and we will send a Cognito verification code to reset your password.
+          </p>
+          <label className="field">
+            <span>Email</span>
+            <input
+              type="email"
+              required
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@example.com"
+            />
+          </label>
+          <div className="button-row">
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              {busy ? "Sending code..." : "Send Reset Code"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => switchMode("signin")}
+            >
+              Back to Sign In
+            </button>
+          </div>
+        </form>
+      )}
+
+      {mode === "forgot_confirm" && (
+        <form onSubmit={handleConfirmReset} className="form-stack">
+          <h3 style={{ margin: "0 0 0.25rem" }}>Set a new password</h3>
+          <label className="field">
+            <span>Email</span>
+            <input
+              type="email"
+              required
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@example.com"
+            />
+          </label>
+          <label className="field">
+            <span>Verification Code</span>
+            <input
+              type="text"
+              required
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              placeholder="123456"
+            />
+          </label>
+          <label className="field">
+            <span>New Password</span>
+            <input
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="At least 8 chars, upper, lower, number"
+            />
+          </label>
+          <p className="helper-text">
+            Minimum 8 characters, including uppercase, lowercase, and a number.
+          </p>
+          <div className="button-row" style={{ flexWrap: "wrap" }}>
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              {busy ? "Resetting..." : "Reset Password"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={handleRequestReset}
+            >
+              Resend Code
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => switchMode("signin")}
+            >
+              Back to Sign In
+            </button>
+          </div>
         </form>
       )}
 
