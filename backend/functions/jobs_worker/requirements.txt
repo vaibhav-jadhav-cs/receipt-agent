@@ -1,0 +1,4 @@
+# Uses CommonLayer plus Excel & PDF libraries pinned cleanly for Lambda Python 3.12
+openpyxl==3.1.5
+et-xmlfile==2.0.0
+reportlab==5.1.3

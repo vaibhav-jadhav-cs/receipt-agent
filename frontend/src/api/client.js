@@ -428,6 +428,24 @@ export async function confirmDraft(draftId, { acknowledgeDuplicate = false } = {
   });
 }
 
+export async function createAccountantPackJob({ month, from, to, status = "CONFIRMED", includeImages = true } = {}) {
+  const payload = { status, includeImages };
+  if (month) {
+    payload.month = month;
+  } else {
+    payload.from = from;
+    payload.to = to;
+  }
+  return apiFetch("/exports/accountant-pack", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getExportJobStatus(jobId) {
+  return apiFetch(`/jobs/${encodeURIComponent(jobId)}`, { method: "GET" });
+}
+
 export function uploadFileToS3(uploadUrl, file, onProgress, { signal, contentType } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {

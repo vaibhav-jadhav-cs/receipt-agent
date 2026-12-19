@@ -1,5 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { createExport, getExportPreview } from "../api/client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createAccountantPackJob,
+  createExport,
+  getExportJobStatus,
+  getExportPreview,
+} from "../api/client";
+
+const PACK_ERROR_MEANINGS = {
+  ZIP_SIZE_LIMIT_EXCEEDED:
+    "The selected receipts exceed the maximum ZIP archive size limit. Narrow the date range or uncheck 'Include original images'.",
+  EXPORT_LIMIT_EXCEEDED:
+    "Too many matching receipts for a single pack. Please narrow your month or date range.",
+  PACK_LIMIT_REACHED:
+    "Daily Accountant Pack generation limit reached. Try again tomorrow.",
+  JOB_ALREADY_RUNNING:
+    "An Accountant Pack job is already queued or running for your account.",
+  TIMEOUT:
+    "Pack generation exceeded the 15-minute worker timeout. Try fewer receipts or exclude images.",
+};
+
+function currentMonthStr() {
+  const { year, month } = istTodayParts();
+  return `${year}-${pad2(month)}`;
+}
 
 function istTodayParts() {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -62,6 +85,15 @@ export default function Export({ onOpenMissingBreakup }) {
   const [linkExpired, setLinkExpired] = useState(false);
   const [error, setError] = useState("");
 
+  // Accountant Pack (ZIP job) state
+  const [packMonth, setPackMonth] = useState(currentMonthStr);
+  const [packStatus, setPackStatus] = useState("CONFIRMED");
+  const [packIncludeImages, setPackIncludeImages] = useState(true);
+  const [packJob, setPackJob] = useState(null);
+  const [packBusy, setPackBusy] = useState(false);
+  const [packError, setPackError] = useState("");
+  const pollTimerRef = useRef(null);
+
   const loadPreview = useCallback(async () => {
     if (!fromDate || !toDate) return;
     setLoadingPreview(true);
@@ -86,6 +118,60 @@ export default function Export({ onOpenMissingBreakup }) {
     setLinkExpired(false);
     loadPreview();
   }, [loadPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const pollJobUntilDone = useCallback((jobId) => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+    }
+    const tick = async () => {
+      try {
+        const res = await getExportJobStatus(jobId);
+        const job = res?.job;
+        if (!job) return;
+        setPackJob(job);
+        if (job.status === "QUEUED" || job.status === "RUNNING") {
+          pollTimerRef.current = setTimeout(tick, 2000);
+        } else {
+          setPackBusy(false);
+        }
+      } catch (err) {
+        setPackError(err.message || "Failed to poll Accountant Pack job status.");
+        setPackBusy(false);
+      }
+    };
+    pollTimerRef.current = setTimeout(tick, 1200);
+  }, []);
+
+  async function handleStartAccountantPack(e) {
+    e.preventDefault();
+    setPackError("");
+    setPackBusy(true);
+    try {
+      const res = await createAccountantPackJob({
+        month: packMonth,
+        status: packStatus,
+        includeImages: packIncludeImages,
+      });
+      if (res?.job) {
+        setPackJob(res.job);
+        pollJobUntilDone(res.job.jobId);
+      } else {
+        setPackBusy(false);
+      }
+    } catch (err) {
+      const meaning = PACK_ERROR_MEANINGS[err.code];
+      setPackError(meaning ? `${err.message} (${meaning})` : err.message || "Failed to start Accountant Pack.");
+      setPackBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!exportResult?.expiresAt) {
@@ -359,6 +445,113 @@ export default function Export({ onOpenMissingBreakup }) {
           <strong>Download</strong> again to generate a fresh link.
         </div>
       )}
+
+      <hr style={{ margin: "2rem 0", border: "none", borderTop: "1px solid #e5e7eb" }} />
+
+      <div className="card" style={{ background: "#f8fafc" }}>
+        <div className="section-header" style={{ marginBottom: "0.5rem" }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Accountant Pack (ZIP)</h3>
+            <p className="muted" style={{ margin: 0 }}>
+              Bundles <code>Summary.pdf</code>, <code>GST_register.xlsx</code>, <code>index.csv</code>,{" "}
+              <code>README.txt</code>, and original uploaded receipt files into one ZIP.
+            </p>
+          </div>
+        </div>
+
+        {packError && (
+          <div className="alert alert-error" role="alert">
+            {packError}
+          </div>
+        )}
+
+        <form onSubmit={handleStartAccountantPack} className="form-stack">
+          <div className="form-three-col">
+            <div className="field">
+              <label htmlFor="pack-month">Month</label>
+              <input
+                id="pack-month"
+                type="month"
+                value={packMonth}
+                onChange={(e) => setPackMonth(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="pack-status">Expenses to Include</label>
+              <select
+                id="pack-status"
+                className="select-input"
+                value={packStatus}
+                onChange={(e) => setPackStatus(e.target.value)}
+              >
+                <option value="CONFIRMED">Confirmed only (Recommended)</option>
+                <option value="ALL">All statuses</option>
+              </select>
+            </div>
+
+            <div className="field" style={{ justifyContent: "flex-end" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "1.4rem" }}>
+                <input
+                  type="checkbox"
+                  checked={packIncludeImages}
+                  onChange={(e) => setPackIncludeImages(e.target.checked)}
+                />
+                Include original receipt files
+              </label>
+            </div>
+          </div>
+
+          <div className="button-row">
+            <button type="submit" className="btn btn-primary" disabled={packBusy}>
+              {packBusy ? "Building Accountant Pack..." : "Build Accountant Pack (.zip)"}
+            </button>
+          </div>
+        </form>
+
+        {packJob && (
+          <div style={{ marginTop: "1rem" }} aria-live="polite">
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.85rem", marginBottom: "0.25rem" }}>
+              <span>
+                Status: <strong>{packJob.status}</strong> — {packJob.step || "Working"}
+              </span>
+              <span>{packJob.progress ?? 0}%</span>
+            </div>
+            <progress
+              max={100}
+              value={packJob.progress ?? 0}
+              aria-label="Accountant pack progress"
+              style={{ width: "100%", height: "0.75rem" }}
+            />
+
+            {packJob.status === "FAILED" && (
+              <div className="alert alert-error" role="alert" style={{ marginTop: "0.75rem" }}>
+                <strong>Pack Failed ({packJob.errorCode || "ERROR"}):</strong>{" "}
+                {PACK_ERROR_MEANINGS[packJob.errorCode] || "Unable to generate Accountant Pack."}
+              </div>
+            )}
+
+            {packJob.status === "DONE" && packJob.downloadUrl && (
+              <div className="alert alert-success" role="status" style={{ marginTop: "0.75rem" }}>
+                <div className="button-row" style={{ alignItems: "center", flexWrap: "wrap" }}>
+                  <a
+                    href={packJob.downloadUrl}
+                    download={packJob.resultFileName || "accountant_pack.zip"}
+                    rel="noopener noreferrer"
+                    className="btn btn-primary btn-sm"
+                  >
+                    Download {packJob.resultFileName || "Accountant Pack (.zip)"}
+                  </a>
+                  <span className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                    Presigned download link expires in 15 minutes; generated ZIP files expire from S3 within 2 days.
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </section>
   );
 }

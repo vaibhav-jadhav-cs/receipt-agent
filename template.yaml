@@ -163,6 +163,31 @@ Parameters:
     MinValue: 1
     Description: Expiration window in hours for temporary chat-created ExpenseDrafts items.
 
+  ExportMaxReceipts:
+    Type: Number
+    Default: 300
+    MinValue: 1
+    Description: Maximum number of receipts allowed in a single Accountant Pack job.
+
+  ExportMaxZipMB:
+    Type: Number
+    Default: 200
+    MinValue: 10
+    Description: Maximum ZIP archive size (MB) before failing an Accountant Pack job cleanly.
+
+  PacksPerUserPerDay:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Maximum number of Accountant Pack jobs per user per UTC day.
+
+  JobsEphemeralStorageMB:
+    Type: Number
+    Default: 2048
+    MinValue: 512
+    MaxValue: 10240
+    Description: Ephemeral /tmp disk size (MB) allocated to the async Export/Privacy job worker Lambda.
+
   SenderEmail:
     Type: String
     Default: ""
@@ -282,6 +307,12 @@ Resources:
             Status: Enabled
             Prefix: exports/
             ExpirationInDays: 1
+          - Id: ExpireJobExports
+            Status: Enabled
+            TagFilters:
+              - Key: job-export
+                Value: "true"
+            ExpirationInDays: 2
           # Note: vault/ warranty proof copies intentionally have no lifecycle expiration;
           # archival retention and cleanup will be managed by the account-deletion feature later.
 
@@ -635,6 +666,27 @@ Resources:
         - AttributeName: userId
           KeyType: HASH
         - AttributeName: draftId
+          KeyType: RANGE
+
+  ExportJobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-export-jobs"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: jobId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: jobId
           KeyType: RANGE
 
   # ---------------------------------------------------------------------------
@@ -1358,6 +1410,129 @@ Resources:
             ApiId: !Ref ReceiptApi
             Path: /drafts/{id}/confirm
             Method: POST
+
+  JobsWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-jobs-worker"
+      CodeUri: backend/functions/jobs_worker/
+      Timeout: 900
+      MemorySize: 1024
+      EphemeralStorage:
+        Size: !Ref JobsEphemeralStorageMB
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+        MaximumEventAgeInSeconds: 3600
+      Description: Async worker building Accountant Pack ZIPs in /tmp (multipart upload to S3).
+      Environment:
+        Variables:
+          EXPORT_JOBS_TABLE: !Ref ExportJobsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          EXPORT_MAX_RECEIPTS: !Ref ExportMaxReceipts
+          EXPORT_MAX_ZIP_MB: !Ref ExportMaxZipMB
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowUpdateExportJobsStatus
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ExportJobsTable.Arn
+            - Sid: AllowReadExpensesForPack
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowReadReceiptsMetadataForPack
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+              Resource: !GetAtt ReceiptsTable.Arn
+            - Sid: AllowReadOriginalReceiptsOnly
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ReceiptsBucket.Arn}/uploads/*"
+            - Sid: AllowWriteJobArchivesOnly
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:PutObjectTagging
+              Resource: !Sub "${ReceiptsBucket.Arn}/exports/*"
+
+  JobsApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-jobs-api"
+      CodeUri: backend/functions/jobs_api/
+      Timeout: 15
+      MemorySize: 256
+      Description: Queue async Accountant Pack jobs and fetch job status with fresh 15m presigned URLs.
+      Environment:
+        Variables:
+          EXPORT_JOBS_TABLE: !Ref ExportJobsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          JOBS_WORKER_FUNCTION_NAME: !Ref JobsWorkerFunction
+          EXPORT_MAX_RECEIPTS: !Ref ExportMaxReceipts
+          PACKS_PER_USER_PER_DAY: !Ref PacksPerUserPerDay
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowManageExportJobs
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ExportJobsTable.Arn
+            - Sid: AllowCountExpensesForPack
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowIncrementPackDailyCounter
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowPresignJobArchivesOnly
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ReceiptsBucket.Arn}/exports/*"
+            - Sid: AllowInvokeJobsWorkerAsync
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt JobsWorkerFunction.Arn
+      Events:
+        CreateAccountantPack:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /exports/accountant-pack
+            Method: POST
+        GetJobStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /jobs/{jobId}
+            Method: GET
 
   VoiceEditFunction:
     Type: AWS::Serverless::Function
@@ -2572,6 +2747,10 @@ Outputs:
   ExpenseDraftsTableName:
     Description: DynamoDB ExpenseDrafts table name
     Value: !Ref ExpenseDraftsTable
+
+  ExportJobsTableName:
+    Description: DynamoDB ExportJobs table name
+    Value: !Ref ExportJobsTable
 
   Region:
     Description: AWS deployment region

@@ -6,6 +6,7 @@ import base64
 import json
 import random
 import time
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -2617,3 +2618,321 @@ def transact_confirm_draft_to_expense(
         if existing:
             return False, existing
         raise ConflictError("Draft could not be confirmed concurrently (expired or modified).") from exc
+
+
+# ---------------------------------------------------------------------------
+# Feature 10 Part A: ExportJobs async tracking & daily pack/export counters
+# ---------------------------------------------------------------------------
+
+
+def increment_daily_pack_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily Accountant Pack generation counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"PACK#{utc_date_str}",
+        "packCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def increment_daily_data_export_counter(
+    table_name: str,
+    user_id: str,
+    utc_date_str: str,
+    max_per_day: int,
+    ttl_epoch: int,
+) -> bool:
+    """Atomically increment the user's daily privacy DATA_EXPORT counter."""
+    return _increment_counter(
+        table_name,
+        user_id,
+        f"DATA_EXPORT#{utc_date_str}",
+        "dataExportCount",
+        max_per_day,
+        ttl_epoch,
+    )
+
+
+def _is_job_timed_out(
+    job: dict[str, Any],
+    *,
+    timeout_seconds: int = 900,
+    now: datetime | None = None,
+) -> bool:
+    if str(job.get("status") or "").upper() != "RUNNING":
+        return False
+    ref_iso = str(job.get("startedAt") or job.get("updatedAt") or job.get("createdAt") or "").strip()
+    if not ref_iso:
+        return False
+    try:
+        started_dt = datetime.fromisoformat(ref_iso.replace("Z", "+00:00"))
+        if started_dt.tzinfo is None:
+            started_dt = started_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    ref_now = now or datetime.now(timezone.utc)
+    return (ref_now - started_dt).total_seconds() > timeout_seconds
+
+
+def create_export_job(table_name: str, job_item: dict[str, Any]) -> dict[str, Any]:
+    """Persist a new QUEUED ExportJobs item cleanly."""
+    table = get_dynamodb_resource().Table(table_name)
+    sanitized = sanitize_for_dynamodb(job_item)
+    table.put_item(
+        Item=sanitized,
+        ConditionExpression="attribute_not_exists(jobId)",
+    )
+    return serialize_dynamodb_item(sanitized)
+
+
+def list_user_export_jobs(
+    table_name: str,
+    user_id: str,
+    *,
+    job_type: str | None = None,
+) -> list[dict[str, Any]]:
+    """Paginated query of ExportJobs belonging strictly to `user_id`."""
+    table = get_dynamodb_resource().Table(table_name)
+    items: list[dict[str, Any]] = []
+    query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("userId").eq(user_id)}
+    while True:
+        resp = table.query(**query_kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        query_kwargs["ExclusiveStartKey"] = last_key
+    serialized = [serialize_dynamodb_item(it) for it in items]
+    if job_type:
+        target = job_type.strip().upper()
+        serialized = [it for it in serialized if str(it.get("type") or "").upper() == target]
+    serialized.sort(key=lambda j: str(j.get("createdAt") or ""), reverse=True)
+    return serialized
+
+
+def fail_export_job(
+    table_name: str,
+    user_id: str,
+    job_id: str,
+    *,
+    error_code: str,
+    step: str,
+    now_iso: str,
+) -> dict[str, Any] | None:
+    """Mark an ExportJobs record FAILED with a redacted error code (never sensitive text)."""
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        resp = table.update_item(
+            Key={"userId": user_id, "jobId": job_id},
+            UpdateExpression=(
+                "SET #st = :failed, errorCode = :code, step = :step, "
+                "updatedAt = :now, completedAt = :now"
+            ),
+            ConditionExpression="attribute_exists(jobId)",
+            ExpressionAttributeNames={"#st": "status"},
+            ExpressionAttributeValues={
+                ":failed": "FAILED",
+                ":code": str(error_code)[:64],
+                ":step": str(step)[:160],
+                ":now": now_iso,
+            },
+            ReturnValues="ALL_NEW",
+        )
+        return serialize_dynamodb_item(resp["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise
+
+
+def get_export_job(
+    table_name: str,
+    user_id: str,
+    job_id: str,
+    *,
+    timeout_seconds: int = 900,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """
+    Fetch one ExportJobs record owned by `user_id`.
+    Stale RUNNING jobs older than `timeout_seconds` are marked FAILED (code TIMEOUT).
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    resp = table.get_item(Key={"userId": user_id, "jobId": job_id})
+    raw = resp.get("Item")
+    if not raw:
+        return None
+    job = serialize_dynamodb_item(raw)
+    if _is_job_timed_out(job, timeout_seconds=timeout_seconds, now=now):
+        now_iso = (now or datetime.now(timezone.utc)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        updated = fail_export_job(
+            table_name,
+            user_id,
+            job_id,
+            error_code="TIMEOUT",
+            step="Job exceeded worker timeout",
+            now_iso=now_iso,
+        )
+        if updated:
+            return updated
+    return job
+
+
+def find_active_job_for_user(
+    table_name: str,
+    user_id: str,
+    job_type: str,
+    *,
+    timeout_seconds: int = 900,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """
+    Return an active QUEUED or non-stale RUNNING job of `job_type` for `user_id`, if any.
+    Stale RUNNING jobs are marked FAILED (TIMEOUT) rather than blocking new jobs.
+    """
+    ref_now = now or datetime.now(timezone.utc)
+    now_iso = ref_now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    for job in list_user_export_jobs(table_name, user_id, job_type=job_type):
+        st = str(job.get("status") or "").upper()
+        if st == "QUEUED":
+            return job
+        if st == "RUNNING":
+            if _is_job_timed_out(job, timeout_seconds=timeout_seconds, now=ref_now):
+                fail_export_job(
+                    table_name,
+                    user_id,
+                    str(job["jobId"]),
+                    error_code="TIMEOUT",
+                    step="Previous job exceeded worker timeout",
+                    now_iso=now_iso,
+                )
+                continue
+            return job
+    return None
+
+
+def claim_export_job_execution(
+    table_name: str,
+    user_id: str,
+    job_id: str,
+    *,
+    now_iso: str,
+    step: str = "Starting job",
+) -> dict[str, Any] | None:
+    """
+    Atomically claim a QUEUED job into RUNNING so duplicate async Lambda events
+    do not execute the same job twice. Returns updated job or None if not QUEUED.
+    """
+    table = get_dynamodb_resource().Table(table_name)
+    try:
+        resp = table.update_item(
+            Key={"userId": user_id, "jobId": job_id},
+            UpdateExpression=(
+                "SET #st = :running, startedAt = if_not_exists(startedAt, :now), "
+                "updatedAt = :now, progress = :prog, step = :step"
+            ),
+            ConditionExpression="attribute_exists(jobId) AND #st = :queued",
+            ExpressionAttributeNames={"#st": "status"},
+            ExpressionAttributeValues={
+                ":running": "RUNNING",
+                ":queued": "QUEUED",
+                ":now": now_iso,
+                ":prog": 5,
+                ":step": str(step)[:160],
+            },
+            ReturnValues="ALL_NEW",
+        )
+        return serialize_dynamodb_item(resp["Attributes"])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return None
+        raise
+
+
+def update_export_job_progress(
+    table_name: str,
+    user_id: str,
+    job_id: str,
+    *,
+    progress: int,
+    step: str,
+    now_iso: str,
+    extra_attrs: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Update job progress (0-100), step label, and optional non-sensitive checkpoint metadata."""
+    table = get_dynamodb_resource().Table(table_name)
+    clamped = max(0, min(100, int(progress)))
+    set_parts = ["progress = :prog", "step = :step", "updatedAt = :now"]
+    values: dict[str, Any] = {
+        ":prog": clamped,
+        ":step": str(step)[:160],
+        ":now": now_iso,
+    }
+    if extra_attrs:
+        for idx, (k, v) in enumerate(extra_attrs.items()):
+            ph = f":extra_{idx}"
+            set_parts.append(f"{k} = {ph}")
+            values[ph] = sanitize_for_dynamodb(v)
+    resp = table.update_item(
+        Key={"userId": user_id, "jobId": job_id},
+        UpdateExpression="SET " + ", ".join(set_parts),
+        ConditionExpression="attribute_exists(jobId)",
+        ExpressionAttributeValues=values,
+        ReturnValues="ALL_NEW",
+    )
+    return serialize_dynamodb_item(resp["Attributes"])
+
+
+def complete_export_job(
+    table_name: str,
+    user_id: str,
+    job_id: str,
+    *,
+    now_iso: str,
+    step: str = "Completed",
+    result_key: str | None = None,
+    result_file_name: str | None = None,
+    counts: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Mark an ExportJobs item DONE with result S3 key and counts only (zero sensitive text)."""
+    table = get_dynamodb_resource().Table(table_name)
+    set_parts = [
+        "#st = :done",
+        "progress = :prog",
+        "step = :step",
+        "updatedAt = :now",
+        "completedAt = :now",
+    ]
+    values: dict[str, Any] = {
+        ":done": "DONE",
+        ":prog": 100,
+        ":step": str(step)[:160],
+        ":now": now_iso,
+    }
+    if result_key is not None:
+        set_parts.append("resultKey = :rk")
+        values[":rk"] = result_key
+    if result_file_name is not None:
+        set_parts.append("resultFileName = :rfn")
+        values[":rfn"] = result_file_name
+    if counts is not None:
+        set_parts.append("counts = :cnt")
+        values[":cnt"] = sanitize_for_dynamodb(counts)
+
+    resp = table.update_item(
+        Key={"userId": user_id, "jobId": job_id},
+        UpdateExpression="SET " + ", ".join(set_parts),
+        ConditionExpression="attribute_exists(jobId)",
+        ExpressionAttributeNames={"#st": "status"},
+        ExpressionAttributeValues=values,
+        ReturnValues="ALL_NEW",
+    )
+    return serialize_dynamodb_item(resp["Attributes"])

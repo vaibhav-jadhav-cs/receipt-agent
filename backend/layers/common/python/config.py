@@ -161,7 +161,20 @@ USER_DATA_TABLE_REGISTRY: tuple[dict[str, str], ...] = (
     {"envVar": "PRICE_ITEMS_TABLE", "logicalName": "PriceItems", "pk": "userId", "sk": "itemKey"},
     {"envVar": "PRICE_OBSERVATIONS_TABLE", "logicalName": "PriceObservations", "pk": "userId", "sk": "obsKey"},
     {"envVar": "MONTHLY_SUMMARIES_TABLE", "logicalName": "MonthlySummaries", "pk": "userId", "sk": "month"},
+    {"envVar": "EXPORT_JOBS_TABLE", "logicalName": "ExportJobs", "pk": "userId", "sk": "jobId"},
 )
+
+# Feature 10: Async Jobs, Accountant Pack, Subscription Manager, Privacy & Hardening
+JOB_TYPES: tuple[str, ...] = ("ACCOUNTANT_PACK", "DATA_EXPORT", "DATA_DELETE")
+JOB_STATUSES: tuple[str, ...] = ("QUEUED", "RUNNING", "DONE", "FAILED")
+DEFAULT_JOB_TTL_DAYS: int = 7
+DEFAULT_JOB_TIMEOUT_SECONDS: int = 900
+JOB_EXPORTS_SUBPREFIX: str = "jobs"
+DEFAULT_EXPORT_MAX_RECEIPTS: int = 300
+DEFAULT_EXPORT_MAX_ZIP_MB: int = 200
+DEFAULT_PACKS_PER_USER_PER_DAY: int = 5
+DEFAULT_DATA_EXPORTS_PER_USER_PER_DAY: int = 2
+ACCOUNT_DELETION_VERIFICATION_WAIT_SECONDS: int = 90
 
 # LLM Provider Abstraction (Step 5 addendum: temporary Bedrock hold workaround)
 SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = ("bedrock", "gemini")
@@ -631,3 +644,51 @@ def get_draft_ttl_hours() -> int:
         return max(1, int(raw))
     except ValueError:
         return DEFAULT_DRAFT_TTL_HOURS
+
+
+def get_export_jobs_table_name() -> str:
+    table_name = os.environ.get("EXPORT_JOBS_TABLE", "").strip()
+    if not table_name:
+        raise RuntimeError("EXPORT_JOBS_TABLE environment variable is not set.")
+    return table_name
+
+
+def get_jobs_worker_function_name() -> str:
+    fn = os.environ.get("JOBS_WORKER_FUNCTION_NAME", "").strip()
+    if not fn:
+        raise RuntimeError("JOBS_WORKER_FUNCTION_NAME environment variable is not set.")
+    return fn
+
+
+def get_export_max_receipts() -> int:
+    raw = os.environ.get("EXPORT_MAX_RECEIPTS", str(DEFAULT_EXPORT_MAX_RECEIPTS)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_EXPORT_MAX_RECEIPTS
+
+
+def get_export_max_zip_mb() -> int:
+    raw = os.environ.get("EXPORT_MAX_ZIP_MB", str(DEFAULT_EXPORT_MAX_ZIP_MB)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_EXPORT_MAX_ZIP_MB
+
+
+def get_packs_per_user_per_day() -> int:
+    raw = os.environ.get("PACKS_PER_USER_PER_DAY", str(DEFAULT_PACKS_PER_USER_PER_DAY)).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_PACKS_PER_USER_PER_DAY
+
+
+def get_data_exports_per_user_per_day() -> int:
+    raw = os.environ.get(
+        "DATA_EXPORTS_PER_USER_PER_DAY", str(DEFAULT_DATA_EXPORTS_PER_USER_PER_DAY)
+    ).strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_DATA_EXPORTS_PER_USER_PER_DAY
