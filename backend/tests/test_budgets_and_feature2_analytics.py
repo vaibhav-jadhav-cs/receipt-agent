@@ -484,9 +484,14 @@ def test_template_existing_gsis_unchanged_budgets_iam_scoped_and_no_dangerous_ht
         check=False,
     )
     diff_text = diff_res.stdout or ""
-    assert "IndexName: ByDupHash" not in diff_text
-    assert "IndexName: ByDate" not in diff_text
-    assert "NonKeyAttributes:" not in diff_text
+    changed_lines = "\n".join(
+        line
+        for line in diff_text.splitlines()
+        if (line.startswith("+") or line.startswith("-")) and not line.startswith(("+++", "---"))
+    )
+    assert "IndexName: ByDupHash" not in changed_lines
+    assert "IndexName: ByDate" not in changed_lines
+    assert "NonKeyAttributes:" not in changed_lines
 
     # 2. Scoped IAM on BudgetsApiFunction & ComputeInsightsFunction Budgets policy
     class _CfnLoader(yaml.SafeLoader):

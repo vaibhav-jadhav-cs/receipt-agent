@@ -713,7 +713,11 @@ def compute_gst_summary(
     vendor_counts: dict[tuple[str, str, str], int] = defaultdict(int)
     vendor_names: dict[tuple[str, str, str], str] = {}
 
+    slab_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    itc_eligible_tax_by_currency: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+
     missing_gstin: list[dict[str, Any]] = []
+    from validation import classify_gstin_issue
 
     for exp in included:
         cur = normalize_currency(exp.get("currency"))
@@ -726,6 +730,53 @@ def compute_gst_summary(
         tax_by_currency[cur] += tax_dec
         spend_by_currency[cur] += total_dec
         counts_by_currency[cur] += 1
+
+        exp_issues = exp.get("issues") or []
+        has_tax_breakup_incomplete = (
+            not exp.get("taxVerified")
+            and (
+                exp.get("taxBreakupIssueCode") == "TAX_BREAKUP_INCOMPLETE"
+                or bool(exp.get("taxBreakupWarning"))
+                or any(isinstance(i, dict) and i.get("code") == "TAX_BREAKUP_INCOMPLETE" for i in exp_issues)
+            )
+        )
+        has_gstin_issue = False
+        if gstin and not exp.get("gstinVerified"):
+            g_code, _ = classify_gstin_issue(gstin)
+            has_gstin_issue = bool(exp.get("gstinWarning") or g_code is not None)
+        if gstin and not has_gstin_issue and not has_tax_breakup_incomplete:
+            itc_eligible_tax_by_currency[cur] += tax_dec
+
+        slabs = exp.get("taxSlabs")
+        if isinstance(slabs, list) and slabs:
+            for slab in slabs:
+                if not isinstance(slab, dict):
+                    continue
+                rate_val = slab.get("rate")
+                rate_label = f"{Decimal(str(rate_val)).normalize():f}%" if rate_val is not None else "Unspecified"
+                s_key = (cur, rate_label)
+                if s_key not in slab_buckets:
+                    slab_buckets[s_key] = {
+                        "currency": cur,
+                        "rate": rate_label,
+                        "taxableValue": Decimal("0"),
+                        "cgst": Decimal("0"),
+                        "sgst": Decimal("0"),
+                        "igst": Decimal("0"),
+                        "cess": Decimal("0"),
+                        "totalTax": Decimal("0"),
+                        "expenseCount": 0,
+                    }
+                b = slab_buckets[s_key]
+                for fk in ("taxableValue", "cgst", "sgst", "igst", "cess"):
+                    if slab.get(fk) is not None:
+                        b[fk] += Decimal(str(slab[fk]))
+                slab_tax = sum(
+                    (Decimal(str(slab[fk])) for fk in ("cgst", "sgst", "igst", "cess") if slab.get(fk) is not None),
+                    Decimal("0"),
+                )
+                b["totalTax"] += slab_tax
+                b["expenseCount"] += 1
 
         bucket = (cur, vkey, gstin)
         vendor_tax[bucket] += tax_dec
@@ -752,6 +803,7 @@ def compute_gst_summary(
         {
             "currency": cur,
             "totalTax": fmt_money(tax_by_currency[cur]),
+            "itcEligibleTax": fmt_money(itc_eligible_tax_by_currency[cur]),
             "totalSpend": fmt_money(spend_by_currency[cur]),
             "expenseCount": counts_by_currency[cur],
         }
@@ -776,6 +828,68 @@ def compute_gst_summary(
 
     missing_gstin.sort(key=lambda r: str(r.get("invoiceDate") or ""), reverse=True)
 
+    needs_checking_gstin: list[dict[str, Any]] = []
+    for exp in included:
+        exp_issues = exp.get("issues") or []
+        has_tax_breakup_incomplete = (
+            not exp.get("taxVerified")
+            and (
+                exp.get("taxBreakupIssueCode") == "TAX_BREAKUP_INCOMPLETE"
+                or bool(exp.get("taxBreakupWarning"))
+                or any(isinstance(i, dict) and i.get("code") == "TAX_BREAKUP_INCOMPLETE" for i in exp_issues)
+            )
+        )
+        raw_g = str(exp.get("gstin") or "").strip()
+        g_code, g_msg = classify_gstin_issue(raw_g) if (raw_g and not exp.get("gstinVerified")) else (None, None)
+        has_gstin_warn = bool(raw_g and not exp.get("gstinVerified") and (exp.get("gstinWarning") or g_code is not None))
+
+        if has_gstin_warn:
+            needs_checking_gstin.append({
+                "expenseId": exp.get("expenseId"),
+                "receiptId": exp.get("receiptId"),
+                "vendorName": exp.get("vendorName") or "Unknown vendor",
+                "invoiceDate": exp.get("invoiceDate"),
+                "gstin": raw_g,
+                "currency": normalize_currency(exp.get("currency")),
+                "total": fmt_money(signed_expense_amount(exp, "total") or Decimal("0")),
+                "tax": fmt_money(signed_expense_amount(exp, "tax") or Decimal("0")),
+                "warning": str(exp.get("gstinWarning") or g_msg or "GSTIN could not be verified, please check the number"),
+                "code": str(exp.get("gstinIssueCode") or g_code or "GSTIN_CHECKSUM_MISMATCH"),
+            })
+        elif has_tax_breakup_incomplete:
+            needs_checking_gstin.append({
+                "expenseId": exp.get("expenseId"),
+                "receiptId": exp.get("receiptId"),
+                "vendorName": exp.get("vendorName") or "Unknown vendor",
+                "invoiceDate": exp.get("invoiceDate"),
+                "gstin": raw_g or None,
+                "currency": normalize_currency(exp.get("currency")),
+                "total": fmt_money(signed_expense_amount(exp, "total") or Decimal("0")),
+                "tax": fmt_money(signed_expense_amount(exp, "tax") or Decimal("0")),
+                "warning": str(exp.get("taxBreakupWarning") or "The tax split could not be fully read; totals are consistent"),
+                "code": "TAX_BREAKUP_INCOMPLETE",
+            })
+
+    by_slab = [
+        {
+            "currency": b["currency"],
+            "rate": b["rate"],
+            "taxableValue": fmt_money(b["taxableValue"]),
+            "cgst": fmt_money(b["cgst"]),
+            "sgst": fmt_money(b["sgst"]),
+            "igst": fmt_money(b["igst"]),
+            "cess": fmt_money(b["cess"]),
+            "totalTax": fmt_money(b["totalTax"]),
+            "expenseCount": b["expenseCount"],
+        }
+        for (_, _), b in sorted(
+            slab_buckets.items(),
+            key=lambda kv: (_currency_sort_key(kv[0][0]), kv[0][1]),
+        )
+    ]
+
+    from ca_filing_workbook import compute_filing_readiness
+
     return {
         "disclaimer": GST_DISCLAIMER,
         "periodLabel": period_label,
@@ -785,7 +899,10 @@ def compute_gst_summary(
         "reviewNotice": _review_exclusion_message(excluded_review),
         "currencies": currency_summaries,
         "byVendor": by_vendor,
+        "bySlab": by_slab,
         "missingGstinExpenses": missing_gstin,
+        "needsCheckingGstinExpenses": needs_checking_gstin,
+        "filingReadiness": compute_filing_readiness(included),
     }
 
 

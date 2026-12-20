@@ -1,0 +1,231 @@
+[
+  {
+    "filename": "01_cafe_bengaluru.png",
+    "vendorName": "Third Wave Coffee Roasters",
+    "invoiceDate": "2026-12-01",
+    "category": "Food & Dining",
+    "gstin": "29AABCT1234F1ZM",
+    "taxableValue": "400.00",
+    "cgst": "10.00",
+    "sgst": "10.00",
+    "igst": null,
+    "total": "420.00",
+    "status": "VALIDATED",
+    "lines": [
+      "Third Wave Coffee",
+      "Latte + Sandwich",
+      "Subtotal: Rs 400.00",
+      "CGST 2.5%: 10.00",
+      "SGST 2.5%: 10.00",
+      "Total: Rs 420.00"
+    ]
+  },
+  {
+    "filename": "02_cab_airport.png",
+    "vendorName": "Uber India Systems Pvt Ltd",
+    "invoiceDate": "2026-12-01",
+    "category": "Travel",
+    "gstin": "27AABCU9603R1ZN",
+    "taxableValue": "800.00",
+    "cgst": "20.00",
+    "sgst": "20.00",
+    "igst": null,
+    "total": "840.00",
+    "status": "VALIDATED",
+    "lines": [
+      "Uber Trip - Airport",
+      "Base Fare: Rs 800.00",
+      "CGST 2.5%: 20.00",
+      "SGST 2.5%: 20.00",
+      "Total: Rs 840.00"
+    ]
+  },
+  {
+    "filename": "03_hotel_mumbai.png",
+    "vendorName": "Ginger Hotels Mumbai",
+    "invoiceDate": "2026-12-02",
+    "category": "Travel",
+    "gstin": "27AAACG1234M1ZP",
+    "taxableValue": "4000.00",
+    "cgst": "240.00",
+    "sgst": "240.00",
+    "igst": null,
+    "total": "4480.00",
+    "status": "VALIDATED",
+    "lines": [
+      "Ginger Hotels",
+      "1 Night Stay",
+      "Taxable: Rs 4000.00",
+      "CGST 6%: 240.00",
+      "SGST 6%: 240.00",
+      "Total: Rs 4480.00"
+    ]
+  },
+  {
+    "filename": "04_dinner_team.png",
+    "vendorName": "Biryani Blues",
+    "invoiceDate": "2026-12-02",
+    "category": "Food & Dining",
+    "gstin": "27AABCK7241A1Z0",
+    "taxableValue": "1200.00",
+    "cgst": "30.00",
+    "sgst": "30.00",
+    "igst": null,
+    "total": "1260.00",
+    "status": "VALIDATED",
+    "lines": [
+      "Biryani Blues",
+      "Team Dinner + Beer",
+      "Subtotal: Rs 1200.00",
+      "CGST 2.5%: 30.00",
+      "SGST 2.5%: 30.00",
+      "Total: Rs 1260.00"
+    ]
+  },
+  {
+    "filename": "05_stationery.png",
+    "vendorName": "Staples Office Mart",
+    "invoiceDate": "2026-12-03",
+    "category": "Office Supplies",
+    "gstin": "29AAACS5555B1ZG",
+    "taxableValue": "1000.00",
+    "cgst": null,
+    "sgst": null,
+    "igst": "180.00",
+    "total": "1180.00",
+    "status": "VALIDATED",
+    "lines": [
+      "Staples Office Mart",
+      "Printer Paper & Pens",
+      "Taxable: Rs 1000.00",
+      "IGST 18%: 180.00",
+      "Total: Rs 1180.00"
+    ]
+  },
+  {
+    "filename": "06_blurry_fuel.png",
+    "vendorName": "HPCL Fuel Station",
+    "invoiceDate": "2026-12-03",
+    "category": "Fuel",
+    "gstin": null,
+    "taxableValue": null,
+    "cgst": null,
+    "sgst": null,
+    "igst": null,
+    "total": "1500.00",
+    "status": "NEEDS_REVIEW",
+    "lines": [
+      "HPCL Pump",
+      "Petrol 15L",
+      "Total: Rs 1500.00 (Blurry)"
+    ]
+  },
+  {
+    "filename": "07_multislab_kirana_wholesale.png",
+    "vendorName": "Krishna Agro & Spice Wholesalers",
+    "invoiceDate": "2026-12-04",
+    "category": "Groceries",
+    "gstin": "27AABCK7241A1ZY",
+    "taxableValue": "18943.00",
+    "cgst": "581.37",
+    "sgst": "581.37",
+    "igst": null,
+    "roundOff": "0.26",
+    "total": "20106.00",
+    "taxSlabs": [
+      {
+        "rate": "2.5",
+        "cgst": "210.75",
+        "sgst": "210.75"
+      },
+      {
+        "rate": "6.0",
+        "cgst": "85.50",
+        "sgst": "85.50"
+      },
+      {
+        "rate": "9.0",
+        "cgst": "285.12",
+        "sgst": "285.12"
+      }
+    ],
+    "status": "CONFIRMED",
+    "lines": [
+      "Krishna Agro & Spice Wholesalers",
+      "Sub-Total: Rs 18943.00",
+      "CGST 2.5% Rs 210.75 | SGST 2.5% Rs 210.75",
+      "CGST 6.0% Rs 85.50 | SGST 6.0% Rs 85.50",
+      "CGST 9.0% Rs 285.12 | SGST 9.0% Rs 285.12",
+      "Total Tax: Rs 1162.74",
+      "Round Off: +Rs 0.26",
+      "Grand Total: Rs 20106.00"
+    ]
+  },
+  {
+    "filename": "08_multislab_hardware.png",
+    "vendorName": "Bharat Hardware & Electricals",
+    "invoiceDate": "2026-12-05",
+    "category": "Office Supplies",
+    "gstin": "27AABCB1234C1ZE",
+    "taxableValue": "15000.00",
+    "cgst": "1200.00",
+    "sgst": "1200.00",
+    "igst": null,
+    "total": "17400.00",
+    "taxSlabs": [
+      {
+        "rate": "6.0",
+        "cgst": "300.00",
+        "sgst": "300.00"
+      },
+      {
+        "rate": "9.0",
+        "cgst": "900.00",
+        "sgst": "900.00"
+      }
+    ],
+    "status": "CONFIRMED",
+    "lines": [
+      "Bharat Hardware & Electricals",
+      "Sub-Total: Rs 15000.00",
+      "CGST 6% Rs 300.00 | SGST 6% Rs 300.00",
+      "CGST 9% Rs 900.00 | SGST 9% Rs 900.00",
+      "Total Tax: Rs 2400.00",
+      "Grand Total: Rs 17400.00"
+    ]
+  },
+  {
+    "filename": "09_multislab_igst_cess.png",
+    "vendorName": "Metro Distributors Pvt Ltd",
+    "invoiceDate": "2026-12-06",
+    "category": "Business Services",
+    "gstin": "29AABCM5678D1Z9",
+    "taxableValue": "20000.00",
+    "cgst": null,
+    "sgst": null,
+    "igst": "4600.00",
+    "cess": "400.00",
+    "total": "25000.00",
+    "taxSlabs": [
+      {
+        "rate": "18.0",
+        "igst": "1800.00"
+      },
+      {
+        "rate": "28.0",
+        "igst": "2800.00",
+        "cess": "400.00"
+      }
+    ],
+    "status": "CONFIRMED",
+    "lines": [
+      "Metro Distributors Pvt Ltd",
+      "Sub-Total: Rs 20000.00",
+      "IGST 18%: Rs 1800.00",
+      "IGST 28%: Rs 2800.00",
+      "CESS: Rs 400.00",
+      "Total Tax: Rs 5000.00",
+      "Grand Total: Rs 25000.00"
+    ]
+  }
+]

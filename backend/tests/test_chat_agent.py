@@ -377,3 +377,54 @@ def test_chat_tool_call_limit_timeout_daily_cap_and_session_isolation(monkeypatc
     assert r2["statusCode"] == 200
     assert r3["statusCode"] == 429
     assert json.loads(r3["body"])["error"]["code"] == "DAILY_LIMIT"
+
+
+def test_chat_anti_hallucination_output_guard_and_app_help(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENABLE_TELEGRAM", "false")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "ReceiptAgentBot")
+
+    raw = (
+        "Message @ReceiptAgentBot or @FakeBotHandle, visit https://evil.example/phish, "
+        "or email support@fake-receipt.example for help."
+    )
+    cleaned = chat_app.sanitize_chat_output(raw, tool_results=[])
+    assert "@ReceiptAgentBot" not in cleaned
+    assert "@FakeBotHandle" not in cleaned
+    assert "https://evil.example/phish" not in cleaned
+    assert "support@fake-receipt.example" not in cleaned
+    assert cleaned.count("[removed]") == 4
+
+    # When Telegram is enabled, @ReceiptAgentBot & https://t.me/ReceiptAgentBot are allowed,
+    # while unverified handles/URLs/emails are still replaced with [removed].
+    monkeypatch.setenv("ENABLE_TELEGRAM", "true")
+    cleaned_enabled = chat_app.sanitize_chat_output(
+        "Use @ReceiptAgentBot (https://t.me/ReceiptAgentBot), not @FakeBot or https://evil.example or a@b.co.",
+        tool_results=[],
+    )
+    assert "@ReceiptAgentBot" in cleaned_enabled
+    assert "https://t.me/ReceiptAgentBot" in cleaned_enabled
+    assert "@FakeBot" not in cleaned_enabled
+    assert "https://evil.example" not in cleaned_enabled
+    assert "a@b.co" not in cleaned_enabled
+
+    # app_help tool reflects EnableTelegram env var accurately
+    state: dict[str, Any] = {
+        "toolCallCount": 0,
+        "toolsCalled": [],
+        "argKeysLog": [],
+        "rowsRead": 0,
+        "filtersUsed": {},
+        "citations": [],
+        "artifacts": [],
+        "toolResults": [],
+    }
+    tools = chat_app.build_user_chat_tools(
+        user_id="user-1",
+        expenses_table="unused",
+        state=state,
+        allow_propose=False,
+    )
+    app_help_tool = next(t for t in tools if getattr(t, "__name__", "") == "app_help" or getattr(t, "tool_name", "") == "app_help")
+    help_res = json.loads(app_help_tool("telegram"))
+    assert help_res["telegramEnabled"] is True
+    assert help_res["telegram"]["botHandle"] == "@ReceiptAgentBot"

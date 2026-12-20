@@ -1,0 +1,9 @@
+boto3>=1.35.0
+moto>=5.0.0
+openpyxl>=3.1.5
+pillow>=10.4.0
+pip-audit>=2.7.3
+pytest>=8.3.0
+pyyaml>=6.0.2
+reportlab>=4.2.5
+XlsxWriter>=3.3.7

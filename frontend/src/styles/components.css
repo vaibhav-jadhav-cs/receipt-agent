@@ -203,6 +203,47 @@
   text-overflow: ellipsis;
 }
 
+.mobile-bottom-nav {
+  display: none !important;
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2, 8px);
+  padding: var(--sp-4, 16px);
+  min-width: 0;
+}
+
+.kpi-label {
+  display: block;
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.kpi-value {
+  display: block;
+  font-size: var(--text-xl, 24px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+}
+
+@media (max-width: 768px) {
+  .mobile-bottom-nav {
+    display: grid !important;
+  }
+}
+
 .btn-sidebar-signout {
   background: var(--sidebar-surface);
   color: var(--sidebar-text);
@@ -242,6 +283,47 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.mobile-bottom-nav {
+  display: none !important;
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2, 8px);
+  padding: var(--sp-4, 16px);
+  min-width: 0;
+}
+
+.kpi-label {
+  display: block;
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.kpi-value {
+  display: block;
+  font-size: var(--text-xl, 24px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+}
+
+@media (max-width: 768px) {
+  .mobile-bottom-nav {
+    display: grid !important;
+  }
 }
 
 .topbar-right {
@@ -370,6 +452,47 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.mobile-bottom-nav {
+  display: none !important;
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2, 8px);
+  padding: var(--sp-4, 16px);
+  min-width: 0;
+}
+
+.kpi-label {
+  display: block;
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.kpi-value {
+  display: block;
+  font-size: var(--text-xl, 24px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+}
+
+@media (max-width: 768px) {
+  .mobile-bottom-nav {
+    display: grid !important;
+  }
 }
 
 .account-dropdown-item {
@@ -714,6 +837,8 @@
 }
 
 .card {
+  min-width: 0;
+  max-width: 100%;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -2062,6 +2187,47 @@ progress {
   text-overflow: ellipsis;
 }
 
+.mobile-bottom-nav {
+  display: none !important;
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2, 8px);
+  padding: var(--sp-4, 16px);
+  min-width: 0;
+}
+
+.kpi-label {
+  display: block;
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.kpi-value {
+  display: block;
+  font-size: var(--text-xl, 24px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+}
+
+@media (max-width: 768px) {
+  .mobile-bottom-nav {
+    display: grid !important;
+  }
+}
+
 .recent-vendor-btn:hover {
   color: var(--primary);
   text-decoration: underline;
@@ -2167,10 +2333,13 @@ progress {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .donut-legend-btn {
   width: 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -2203,6 +2372,47 @@ progress {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.mobile-bottom-nav {
+  display: none !important;
+}
+
+.kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2, 8px);
+  padding: var(--sp-4, 16px);
+  min-width: 0;
+}
+
+.kpi-label {
+  display: block;
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.kpi-value {
+  display: block;
+  font-size: var(--text-xl, 24px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+}
+
+@media (max-width: 768px) {
+  .mobile-bottom-nav {
+    display: grid !important;
+  }
 }
 
 .donut-legend-val {

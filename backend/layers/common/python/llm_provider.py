@@ -576,6 +576,57 @@ def invoke_structured_text_tool(
     return provider, model_id, resp
 
 
+def transcribe_audio(
+    audio_bytes: bytes,
+    mime_type: str = "audio/ogg",
+    *,
+    language_hint: str = "en",
+    provider_override: str | None = None,
+    model_id_override: str | None = None,
+    gemini_client: Any = None,
+    ssm_client_factory: Callable[[], Any] | None = None,
+) -> str:
+    """
+    Transcribe short voice note bytes using the active provider abstraction.
+    Audio bytes are used in-memory only and never logged or persisted.
+    """
+    if not audio_bytes:
+        raise ValueError("Audio payload is empty.")
+    provider, model_id = resolve_provider_and_model(
+        "chat",
+        provider_override=provider_override,
+        model_id_override=model_id_override,
+    )
+    if provider != "gemini":
+        raise RuntimeError(f"Audio transcription is not supported on provider '{provider}'.")
+
+    from google.genai import types  # lazy import
+
+    api_key = get_gemini_api_key(ssm_client_factory=ssm_client_factory)
+    client = gemini_client or _create_gemini_client(api_key)
+    prompt = (
+        f"Transcribe this short voice message verbatim (language hint: {language_hint}; "
+        "may be English, Hindi, or Hinglish). Return only the transcribed text with no commentary."
+    )
+    contents = types.Content(
+        role="user",
+        parts=[
+            types.Part.from_bytes(data=bytes(audio_bytes), mime_type=mime_type or "audio/ogg"),
+            types.Part.from_text(text=prompt),
+        ],
+    )
+    try:
+        resp = client.models.generate_content(
+            model=model_id,
+            contents=contents,
+            config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=256),
+        )
+        text = str(getattr(resp, "text", "") or "").strip()
+        return " ".join(text.split())
+    except Exception as exc:
+        raise RuntimeError(redact_error_message(exc, [api_key])) from exc
+
+
 def warm_up_cold_start() -> None:
     """Eagerly fetch and cache the SSM Gemini key during Lambda cold start if Gemini is active."""
     try:

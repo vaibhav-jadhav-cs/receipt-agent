@@ -29,13 +29,22 @@ from analytics import (
     signed_expense_amount,
     to_decimal,
 )
+from ca_filing_workbook import (
+    build_ca_filing_xlsx_bytes,
+    build_purchase_register_csv_bytes,
+    ca_period_tag,
+    compute_clean_bill_filename,
+    compute_filing_readiness,
+    is_non_stock_operating_expense,
+)
 from config import DEFAULT_CURRENCY, EXPORT_DISCLAIMER
-from export_workbook import build_xlsx_bytes, sanitize_csv_text
+from export_workbook import build_csv_bytes, build_xlsx_bytes, sanitize_csv_text
 from filename_sanitize import (
     DeduplicatedPathAllocator,
     normalize_zip_extension,
     sanitize_pack_segment,
 )
+from tally_xml import build_tally_purchase_vouchers_xml
 from validation import is_missing_gst_breakup
 
 MAX_PACK_RANGE_DAYS = 366
@@ -490,54 +499,133 @@ def build_pack_index_csv_bytes(index_rows: list[dict[str, Any]]) -> bytes:
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
+def _allocate_ca_bill_path(
+    used_lower: set[str],
+    folder: str,
+    base_filename: str,
+) -> tuple[str, str]:
+    """Allocate `<folder>/<filename>` uniquely without altering the amount/date/extension pattern."""
+    stem, dot, ext = base_filename.rpartition(".")
+    if not dot:
+        stem, ext = base_filename, "bin"
+    candidate_name = f"{stem}.{ext}"
+    full_path = f"{folder}/{candidate_name}"
+    if full_path.casefold() not in used_lower:
+        used_lower.add(full_path.casefold())
+        return full_path, candidate_name
+    idx = 2
+    while True:
+        cand_name = f"{stem}_{idx}.{ext}"
+        cand_full = f"{folder}/{cand_name}"
+        if cand_full.casefold() not in used_lower:
+            used_lower.add(cand_full.casefold())
+            return cand_full, cand_name
+        idx += 1
+
+
 def _build_pack_readme_text(
     *,
     summary: dict[str, Any],
+    readiness: dict[str, int],
     included_images: int,
     missing_files: list[str],
     pdf_replaced_chars: int,
     include_images: bool,
+    xlsx_rel: str,
+    csv_rel: str,
+    tally_rel: str,
+    pdf_rel: str,
+    setup_info: dict[str, Any] | None = None,
 ) -> str:
-    gen_ist = ist_now().strftime("%Y-%m-%d %H:%M:%S IST")
+    gen_ist = ist_now().strftime("%d-%m-%Y %H:%M:%S IST")
+    setup = setup_info or {}
+    biz_name = str(setup.get("shopName") or setup.get("businessName") or "").strip()
+    user_gstin = str(setup.get("gstin") or "").strip()
+
     lines = [
-        "RECEIPT AGENT - ACCOUNTANT PACK",
-        "================================",
-        f"Period         : {summary['period']['from']} to {summary['period']['to']}",
-        f"Status Filter  : {summary['statusFilter']}",
-        f"Generated At   : {gen_ist}",
-        f"Total Expenses : {summary['expenseCount']}",
-        f"Images Included: {included_images}" if include_images else "Images Included: 0 (includeImages=false)",
-        f"Missing Files  : {len(missing_files)}",
-        f"Missing GST Breakup Count: {summary['missingTaxBreakupCount']}",
-        "",
-        "TOTALS BY CURRENCY",
+        "RECEIPT AGENT - CA FILING PACK COVER NOTE",
+        "==========================================",
     ]
+    if biz_name:
+        lines.append(f"Business / Shop : {biz_name}")
+    if user_gstin:
+        lines.append(f"GSTIN           : {user_gstin}")
+    lines.extend(
+        [
+            f"Period          : {summary['period']['from']} to {summary['period']['to']}",
+            f"Status Filter   : {summary['statusFilter']}",
+            f"Generated At    : {gen_ist}",
+            f"Total Invoices  : {summary['expenseCount']}",
+            f"Images Included : {included_images}" if include_images else "Images Included : 0 (includeImages=false)",
+            f"Missing Files   : {len(missing_files)}",
+            "",
+            "TOTALS & TAX SUMMARY",
+        ]
+    )
     for cur in summary["currencies"]:
         lines.append(
-            f"- {cur['currency']}: Gross {cur['grossSpendFormatted']} | "
-            f"Credit Notes {cur['creditNotesFormatted']} | "
-            f"Net {cur['netSpendFormatted']} | "
-            f"Extracted Tax {cur['totalTaxFormatted']}"
+            f"- {cur['currency']}: Taxable {cur['taxableValue']} | "
+            f"CGST {cur['cgst']} | SGST {cur['sgst']} | IGST {cur['igst']} | "
+            f"Cess {cur['cess']} | Total Tax {cur['totalTaxFormatted']} | "
+            f"Net Spend {cur['netSpendFormatted']}"
         )
+
     lines.extend(
         [
             "",
-            "CONTENTS",
-            "- README.txt        : Pack overview, counts, and disclaimer.",
-            "- GST_register.xlsx : Full Unicode Excel workbook (Summary, Expenses, GST register, LineItems, CategorySummary, Needs attention).",
-            "- Summary.pdf       : Printable 1-2 page financial & GST summary.",
-            "- index.csv         : Expense ID to ZIP file path mapping.",
-            "- receipts/         : Original uploaded receipt files grouped by YYYY-MM/Category (CN_ prefix on credit notes).",
+            "ITC & FILING READINESS FLAGS",
+            f"- Bills Missing Supplier GSTIN      : {readiness['missingGstinCount']}",
+            f"- Bills with Invalid/Unverified GSTIN: {readiness['invalidGstinCount']}",
+            f"- Bills Missing Invoice Number      : {readiness['missingInvoiceNumberCount']}",
+            f"- Bills Missing HSN/SAC             : {readiness['missingHsnCount']}",
+            f"- Unpaid / Credit Bills (180d track): {readiness['creditBillsCount']}",
+            f"- Unpaid >= 150 Days (ITC Reversal) : {readiness['unpaidOver150DaysCount']}",
+            f"- Non-Stock RCM Applicable Bills    : {readiness['rcmCount']}",
+            f"- Credit / Debit Notes              : {readiness['creditNotesCount']}",
+        ]
+    )
+
+    if summary.get("needsAttention"):
+        lines.extend(["", "FLAGGED / MISSING-GSTIN BILLS (TOP 25)"])
+        for na in summary["needsAttention"][:25]:
+            lines.append(
+                f"- {na['date'] or 'Undated'} | {na['vendor']} | {na['currency']} {na['total']} | {na['reasons']}"
+            )
+
+    lines.extend(
+        [
+            "",
+            "PACK CONTENTS",
+            f"- {xlsx_rel} : 6-sheet CA Filing Workbook (Summary, Purchase_Register_GSTR2B, Expenses_NonStock, Credit_Debit_Notes, GSTR3B_Summary, HSN_Summary) with live Excel SUM/SUMIFS formulas.",
+            f"- 02_Purchase_Bills/  : Renamed purchase bill images/PDFs matching Bill File Name.",
+            f"- 03_Expense_Bills/   : Renamed non-stock operating expense bills matching Bill File Name.",
+            f"- {csv_rel} : Flat UTF-8 BOM CSV copy of Purchase_Register_GSTR2B for Tally/Busy/Zoho Books import.",
+            f"- {tally_rel} : Tally purchase vouchers XML.",
+            f"- {pdf_rel} : Printable summary PDF.",
+            "- README_FOR_CA.txt : This cover note & checklist.",
         ]
     )
     if missing_files:
         lines.append("- missing_files.txt : Receipts whose original files could not be retrieved from S3.")
     if pdf_replaced_chars > 0:
         lines.append(
-            f"\nNote: Summary.pdf replaced {pdf_replaced_chars} non-Latin character(s) (such as Devanagari or emoji) "
-            "with '?' due to built-in PDF font limits. GST_register.xlsx and index.csv retain full Unicode."
+            f"\nNote: {pdf_rel} replaced {pdf_replaced_chars} non-Latin character(s) (such as Devanagari or emoji) "
+            "with '?' due to built-in PDF font limits. The Excel workbook and CSV retain full Unicode."
         )
-    lines.extend(["", f"DISCLAIMER: {EXPORT_DISCLAIMER}", ""])
+
+    lines.extend(
+        [
+            "",
+            "ATTACH BEFORE SENDING TO CA",
+            "---------------------------",
+            "[ ] (a) Monthly Sales Register / GSTR-1 data (B2B, B2C, HSN summary)",
+            "[ ] (b) Business Bank Statement (PDF/Excel for the period)",
+            "[ ] (c) Cash/UPI counter sales summary",
+            "",
+            f"DISCLAIMER: {EXPORT_DISCLAIMER}",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -555,6 +643,7 @@ def build_accountant_pack_zip_to_path(
     include_images: bool = True,
     max_zip_mb: int = 200,
     progress_cb: Callable[[int, str], None] | None = None,
+    setup_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build the Accountant Pack ZIP incrementally on disk at `output_zip_path` inside `/tmp`.
@@ -567,18 +656,16 @@ def build_accountant_pack_zip_to_path(
         to_date=to_date,
         status_filter=status_filter,
     )
+    readiness = compute_filing_readiness(expenses)
+
+    period_tag = ca_period_tag(from_date, to_date)
+    xlsx_rel = f"01_CA_Workbook/CA_Pack_{period_tag}.xlsx"
+    csv_rel = "04_CSV_Tally_Import/Purchase_Register_GSTR2B.csv"
+    tally_rel = f"04_CSV_Tally_Import/Tally_Purchase_Vouchers_{period_tag}.xml"
+    pdf_rel = f"Summary_{period_tag}.pdf"
 
     if progress_cb:
-        progress_cb(15, "Generating GST_register.xlsx")
-    xlsx_bytes = build_xlsx_bytes(
-        expenses,
-        from_date=from_date,
-        to_date=to_date,
-        status_filter=status_filter,
-    )
-
-    if progress_cb:
-        progress_cb(25, "Generating Summary.pdf")
+        progress_cb(15, f"Generating {pdf_rel} & Tally exports")
     pdf_bytes, pdf_replaced_chars = render_summary_pdf_bytes(
         expenses,
         from_date=from_date,
@@ -586,17 +673,18 @@ def build_accountant_pack_zip_to_path(
         status_filter=status_filter,
         summary_data=summary,
     )
+    tally_bytes = build_tally_purchase_vouchers_xml(expenses)
 
-    allocator = DeduplicatedPathAllocator()
+    used_zip_paths: set[str] = set()
     ordered = sorted(
         expenses,
-        key=lambda e: (str(e.get("invoiceDate") or ""), str(e.get("expenseId") or "")),
+        key=lambda e: (str(e.get("invoiceDate") or ""), str(e.get("createdAt") or ""), str(e.get("expenseId") or "")),
     )
 
-    index_rows: list[dict[str, Any]] = []
+    bill_file_names: dict[str, str] = {}
     missing_files: list[str] = []
     included_images = 0
-    total_raw_bytes = len(xlsx_bytes) + len(pdf_bytes)
+    total_raw_bytes = len(pdf_bytes) + len(tally_bytes)
 
     def _check_budget(extra_bytes: int = 0) -> None:
         if total_raw_bytes + extra_bytes > max_zip_bytes:
@@ -631,14 +719,13 @@ def build_accountant_pack_zip_to_path(
             compression=zipfile.ZIP_DEFLATED,
             allowZip64=True,
         ) as zf:
-            zf.writestr("GST_register.xlsx", xlsx_bytes)
-            zf.writestr("Summary.pdf", pdf_bytes)
+            zf.writestr(pdf_rel, pdf_bytes)
+            zf.writestr(tally_rel, tally_bytes)
 
             if include_images and ordered:
                 if progress_cb:
                     progress_cb(35, f"Packaging {len(ordered)} original receipt(s)")
 
-                # Process in small concurrent batches so at most 4 temp files exist on disk at once.
                 batch_size = 4
                 for start in range(0, len(ordered), batch_size):
                     chunk_items = ordered[start : start + batch_size]
@@ -650,35 +737,12 @@ def build_accountant_pack_zip_to_path(
                             rec_id = str(exp.get("receiptId") or "").strip()
                             exp_id = str(exp.get("expenseId") or "")
                             if not rec_id:
-                                index_rows.append(
-                                    {
-                                        "expenseId": exp_id,
-                                        "zipPath": "",
-                                        "date": str(exp.get("invoiceDate") or ""),
-                                        "vendor": str(exp.get("vendorName") or ""),
-                                        "documentType": str(exp.get("documentType") or "INVOICE"),
-                                        "currency": normalize_currency(exp.get("currency")),
-                                        "total": fmt_money(signed_expense_amount(exp, "total") or Decimal("0")),
-                                    }
-                                )
                                 continue
 
                             rec = receipts_by_id.get(rec_id) or {}
                             s3_key = str(rec.get("s3Key") or "").strip()
-                            # Strictly archive ORIGINAL uploads/ file (never processed/preprocessed).
                             if not s3_key or not s3_key.startswith(f"uploads/{user_id}/"):
                                 missing_files.append(f"{exp_id} | {rec_id} | {s3_key or 'MISSING_KEY'} | ORIGINAL_KEY_UNAVAILABLE")
-                                index_rows.append(
-                                    {
-                                        "expenseId": exp_id,
-                                        "zipPath": "",
-                                        "date": str(exp.get("invoiceDate") or ""),
-                                        "vendor": str(exp.get("vendorName") or ""),
-                                        "documentType": str(exp.get("documentType") or "INVOICE"),
-                                        "currency": normalize_currency(exp.get("currency")),
-                                        "total": fmt_money(signed_expense_amount(exp, "total") or Decimal("0")),
-                                    }
-                                )
                                 continue
 
                             fut = pool.submit(_download_original_to_temp, s3_key, dl_tmp, global_idx)
@@ -692,17 +756,6 @@ def build_accountant_pack_zip_to_path(
                             local_path, err_code = fut.result()
                             if not local_path:
                                 missing_files.append(f"{exp_id} | {rec_id} | {s3_key} | {err_code or 'READ_FAILED'}")
-                                index_rows.append(
-                                    {
-                                        "expenseId": exp_id,
-                                        "zipPath": "",
-                                        "date": str(exp.get("invoiceDate") or ""),
-                                        "vendor": str(exp.get("vendorName") or ""),
-                                        "documentType": str(exp.get("documentType") or "INVOICE"),
-                                        "currency": normalize_currency(exp.get("currency")),
-                                        "total": fmt_money(signed_expense_amount(exp, "total") or Decimal("0")),
-                                    }
-                                )
                                 continue
 
                             try:
@@ -710,30 +763,15 @@ def build_accountant_pack_zip_to_path(
                                 _check_budget(file_size)
                                 total_raw_bytes += file_size
 
-                                inv_date = str(exp.get("invoiceDate") or "undated")[:10]
-                                month_seg = inv_date[:7] if len(inv_date) >= 7 and inv_date[4] == "-" else "undated"
-                                cat_seg = str(exp.get("category") or "Uncategorised")
-                                prefix = "CN_" if is_credit_document(exp) else ""
-                                vendor_seg = sanitize_pack_segment(exp.get("vendorName"), fallback="vendor", max_len=50)
-                                inv_seg = sanitize_pack_segment(exp.get("invoiceNumber"), fallback=exp_id[:12] or "noinv", max_len=30)
-                                stem = f"{prefix}{inv_date}_{vendor_seg}_{inv_seg}"
                                 ext = normalize_zip_extension(rec.get("contentType"), s3_key)
-                                zip_path = allocator.allocate(["receipts", month_seg, cat_seg], stem, ext)
+                                base_name = compute_clean_bill_filename(exp, ext=ext)
+                                folder = "03_Expense_Bills" if is_non_stock_operating_expense(exp) else "02_Purchase_Bills"
+                                zip_path, allocated_name = _allocate_ca_bill_path(used_zip_paths, folder, base_name)
 
                                 zf.write(local_path, arcname=zip_path)
                                 _check_budget(0)
                                 included_images += 1
-                                index_rows.append(
-                                    {
-                                        "expenseId": exp_id,
-                                        "zipPath": zip_path,
-                                        "date": str(exp.get("invoiceDate") or ""),
-                                        "vendor": str(exp.get("vendorName") or ""),
-                                        "documentType": str(exp.get("documentType") or "INVOICE"),
-                                        "currency": normalize_currency(exp.get("currency")),
-                                        "total": fmt_money(signed_expense_amount(exp, "total") or Decimal("0")),
-                                    }
-                                )
+                                bill_file_names[exp_id] = allocated_name
                             finally:
                                 if os.path.exists(local_path):
                                     os.remove(local_path)
@@ -741,23 +779,24 @@ def build_accountant_pack_zip_to_path(
                     if progress_cb:
                         pct = 35 + int(50 * min(1.0, (start + len(chunk_items)) / max(1, len(ordered))))
                         progress_cb(pct, f"Packaged {min(len(ordered), start + len(chunk_items))}/{len(ordered)} receipts")
-            else:
-                for exp in ordered:
-                    index_rows.append(
-                        {
-                            "expenseId": str(exp.get("expenseId") or ""),
-                            "zipPath": "",
-                            "date": str(exp.get("invoiceDate") or ""),
-                            "vendor": str(exp.get("vendorName") or ""),
-                            "documentType": str(exp.get("documentType") or "INVOICE"),
-                            "currency": normalize_currency(exp.get("currency")),
-                            "total": fmt_money(signed_expense_amount(exp, "total") or Decimal("0")),
-                        }
-                    )
 
-            index_csv_bytes = build_pack_index_csv_bytes(index_rows)
-            _check_budget(len(index_csv_bytes))
-            zf.writestr("index.csv", index_csv_bytes)
+            if progress_cb:
+                progress_cb(88, f"Generating {xlsx_rel}")
+            xlsx_bytes = build_ca_filing_xlsx_bytes(
+                expenses,
+                from_date=from_date,
+                to_date=to_date,
+                status_filter=status_filter,
+                setup_info=setup_info,
+                bill_file_names=bill_file_names,
+            )
+            csv_bytes = build_purchase_register_csv_bytes(
+                expenses,
+                bill_file_names=bill_file_names,
+            )
+            _check_budget(len(xlsx_bytes) + len(csv_bytes))
+            zf.writestr(xlsx_rel, xlsx_bytes)
+            zf.writestr(csv_rel, csv_bytes)
 
             if missing_files:
                 missing_txt = (
@@ -770,12 +809,18 @@ def build_accountant_pack_zip_to_path(
 
             readme_bytes = _build_pack_readme_text(
                 summary=summary,
+                readiness=readiness,
                 included_images=included_images,
                 missing_files=missing_files,
                 pdf_replaced_chars=pdf_replaced_chars,
                 include_images=include_images,
+                xlsx_rel=xlsx_rel,
+                csv_rel=csv_rel,
+                tally_rel=tally_rel,
+                pdf_rel=pdf_rel,
+                setup_info=setup_info,
             ).encode("utf-8")
-            zf.writestr("README.txt", readme_bytes)
+            zf.writestr("README_FOR_CA.txt", readme_bytes)
 
     _check_budget(0)
     return {

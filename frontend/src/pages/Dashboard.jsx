@@ -1,16 +1,32 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  bulkAutopilotAttention,
+  dismissSetupCard,
   getAnalyticsSummary,
+  getAutopilotAttention,
+  getAutopilotSettings,
   getBudgetStatus,
+  getGuidance,
   getPriceItems,
   getSubscriptionsSummary,
   getWarrantySummary,
   listExpenses,
+  optInAutopilot,
+  snoozeGuidance,
 } from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
 import Icon from "../components/Icon";
 import ShopAvatar from "../components/ShopAvatar";
 import StatusBadge from "../components/StatusBadge";
+import { SkeletonCard } from "../components/Skeleton";
+import { shouldShowDashboardSetupCard } from "../utils/setupUi";
+import { readUiPref, writeUiPref } from "../utils/navigation";
+import {
+  computeOrderedVisibleTiles,
+  loadTilePrefs,
+  moveTileInOrder,
+  saveTilePrefs,
+} from "../utils/toolsGrid";
 
 function istTodayParts() {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -121,6 +137,11 @@ function MiniSparkline({ values = [] }) {
 
 export default function Dashboard({
   user,
+  setupInfo = null,
+  needsReviewCount = 0,
+  onNavigate,
+  onOpenWizard,
+  onSetupUpdated,
   onFilterExpenses,
   onOpenUpload,
   onOpenExpense,
@@ -143,6 +164,19 @@ export default function Dashboard({
   const [priceItems, setPriceItems] = useState([]);
   const [subsSummary, setSubsSummary] = useState(null);
   const [recentExpenses, setRecentExpenses] = useState([]);
+  const [guidance, setGuidance] = useState(null);
+  const [guidanceWhyOpen, setGuidanceWhyOpen] = useState(false);
+  const [snoozeBusy, setSnoozeBusy] = useState(false);
+  const [autopilotMeta, setAutopilotMeta] = useState(null);
+  const [attentionData, setAttentionData] = useState(null);
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [hintsDismissed, setHintsDismissed] = useState(() => Boolean(readUiPref("ra_hints_done", false)));
+  const [editingTiles, setEditingTiles] = useState(false);
+  const [quickAsk, setQuickAsk] = useState("");
+  const userKey = user?.username || user?.userId || "anon";
+  const acctType = setupInfo?.setup?.accountType || "PERSONAL";
+  const buysCredit = setupInfo?.setup?.buysOnCredit || "NO";
+  const [tilePrefs, setTilePrefs] = useState(() => loadTilePrefs(userKey, acctType, buysCredit));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -150,7 +184,7 @@ export default function Dashboard({
     setLoading(true);
     setError("");
     try {
-      const [data, bStatus, wSummary, pData, sSummary, recentRes] = await Promise.all([
+      const [data, bStatus, wSummary, pData, sSummary, recentRes, guidRes, apSettingsRes, apAttentionRes] = await Promise.all([
         getAnalyticsSummary({
           from: fromDate,
           to: toDate,
@@ -161,15 +195,22 @@ export default function Dashboard({
         getPriceItems({ limit: 50 }).catch(() => null),
         getSubscriptionsSummary().catch(() => null),
         listExpenses({ limit: 5 }).catch(() => null),
+        getGuidance().catch(() => null),
+        getAutopilotSettings().catch(() => null),
+        getAutopilotAttention().catch(() => null),
       ]);
       setSummary(data);
       if (bStatus) setBudgetStatus(bStatus);
       if (wSummary) setWarrantySummary(wSummary);
       if (pData && Array.isArray(pData.items)) setPriceItems(pData.items);
       if (sSummary) setSubsSummary(sSummary);
-      if (recentRes && Array.isArray(recentRes.items)) {
-        setRecentExpenses(recentRes.items.slice(0, 5));
+      const recentList = recentRes?.expenses || recentRes?.items || [];
+      if (Array.isArray(recentList)) {
+        setRecentExpenses(recentList.slice(0, 5));
       }
+      if (guidRes) setGuidance(guidRes);
+      if (apSettingsRes) setAutopilotMeta(apSettingsRes);
+      if (apAttentionRes) setAttentionData(apAttentionRes);
     } catch (err) {
       setError(err.message || "Failed to load analytics summary.");
     } finally {
@@ -316,6 +357,39 @@ export default function Dashboard({
     return items;
   }, [summary, warrantySummary, budgetStatus, onOpenReviewQueue, onFilterExpenses, onOpenWarranty, onOpenBudgets]);
 
+  async function handleSnoozeCategory(cat) {
+    if (!cat) return;
+    setSnoozeBusy(true);
+    try {
+      await snoozeGuidance(cat, "snooze");
+      const next = await getGuidance().catch(() => null);
+      if (next) setGuidance(next);
+    } finally {
+      setSnoozeBusy(false);
+    }
+  }
+
+  async function handleAutopilotOptIn(enable, accountType = "PERSONAL") {
+    setAutopilotBusy(true);
+    try {
+      const res = await optInAutopilot(enable, accountType);
+      setAutopilotMeta((prev) => ({ ...(prev || {}), ...res, onboardingSeen: true }));
+    } finally {
+      setAutopilotBusy(false);
+    }
+  }
+
+  async function handleBulkAttention(ids, action) {
+    if (!ids || ids.length === 0) return;
+    setAutopilotBusy(true);
+    try {
+      await bulkAutopilotAttention(ids, action);
+      await loadSummary();
+    } finally {
+      setAutopilotBusy(false);
+    }
+  }
+
   return (
     <div className="dashboard-stack">
       <section className="dashboard-hero card">
@@ -343,6 +417,376 @@ export default function Dashboard({
           </button>
         </div>
       </section>
+
+      {!hintsDismissed && (
+        <section className="alert alert-info" aria-label="Quick tips" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", flexWrap: "wrap", marginBottom: "1rem" }}>
+          <div style={{ fontSize: "0.88rem" }}>
+            <strong>Quick tips:</strong> Drop a bill anywhere to upload · Fix flagged bills in{" "}
+            <strong>Needs attention</strong> · Routine bills auto-approve with <strong>Autopilot</strong> · Press{" "}
+            <code>Ctrl/Cmd+K</code> to jump anywhere.
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => {
+              setHintsDismissed(true);
+              writeUiPref("ra_hints_done", true);
+            }}
+          >
+            Got it
+          </button>
+        </section>
+      )}
+
+      {shouldShowDashboardSetupCard(setupInfo) && (
+        <section className="card" aria-label="Finish your setup">
+          <div className="section-header" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.75rem" }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: "1.05rem" }}>Finish your setup (1 minute)</h2>
+              <p className="muted" style={{ margin: "0.25rem 0 0" }}>
+                Tell us if this is for personal use or a shop so we can hide clutter and set safe defaults.
+              </p>
+            </div>
+            <div style={{ display: "flex", gap: "0.5rem" }}>
+              <button type="button" className="btn btn-primary" onClick={() => onOpenWizard?.()}>
+                Finish setup
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={async () => {
+                  await dismissSetupCard().catch(() => null);
+                  await onSetupUpdated?.();
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {autopilotMeta && !autopilotMeta.settings?.accountTypeSet && (
+        <section className="card" aria-label="Autopilot account type">
+          <div className="section-header" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.75rem" }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: "1.05rem" }}>Autopilot is ON — who is this for?</h2>
+              <p className="muted" style={{ margin: "0.25rem 0 0" }}>
+                Pick once so we set sensible limits automatically. Every automatic action is undoable for 30 days.
+              </p>
+            </div>
+            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-secondary" disabled={autopilotBusy} onClick={() => handleAutopilotOptIn(true, "PERSONAL")}>
+                Personal (₹10,000)
+              </button>
+              <button type="button" className="btn btn-primary" disabled={autopilotBusy} onClick={() => handleAutopilotOptIn(true, "BUSINESS")}>
+                Shop / Business (₹1,00,000)
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {attentionData && (attentionData.items || []).length > 0 && (
+        <section className="card" aria-label="Needs your attention">
+          <div className="section-header" style={{ alignItems: "center", justifyContent: "space-between", marginBottom: "0.5rem" }}>
+            <h2 style={{ margin: 0, fontSize: "1.05rem" }}>
+              Needs your attention ({attentionData.total})
+            </h2>
+            {(attentionData.groups || []).length > 0 && (
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                {attentionData.groups.slice(0, 2).map((grp) => (
+                  <button
+                    key={grp.reason}
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={autopilotBusy}
+                    onClick={() => handleBulkAttention(grp.expenseIds, "confirm")}
+                  >
+                    Confirm {grp.count} ({grp.reason.slice(0, 28)})
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: "0.5rem" }}>
+            {attentionData.items.slice(0, 5).map((it) => (
+              <li key={it.expenseId} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", flexWrap: "wrap", borderBottom: "1px solid var(--border)", paddingBottom: "0.4rem" }}>
+                <div>
+                  <strong>{it.vendorName}</strong> — {it.total ? `₹${it.total}` : "—"}
+                  {Array.isArray(it.reasons) && it.reasons.length > 0 ? (
+                    <ul className="muted" style={{ fontSize: "0.85rem", margin: "0.2rem 0 0 1.1rem", padding: 0 }}>
+                      {it.reasons.map((r, idx) => (
+                        <li key={`${r.code || "r"}-${idx}`}>{r.humanSentence || r.code}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="muted" style={{ fontSize: "0.85rem" }}>{it.reason}</div>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: "0.4rem" }}>
+                  <button type="button" className="btn btn-primary" disabled={autopilotBusy} onClick={() => handleBulkAttention([it.expenseId], "confirm")}>
+                    Confirm
+                  </button>
+                  <button type="button" className="btn btn-secondary" onClick={() => onOpenExpense?.(it.expenseId)}>
+                    Edit
+                  </button>
+                  <button type="button" className="btn btn-secondary" disabled={autopilotBusy} onClick={() => handleBulkAttention([it.expenseId], "dismiss")}>
+                    Dismiss
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="card" aria-label="Your tools">
+        <div className="section-header" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem", marginBottom: "0.75rem" }}>
+          <h2 style={{ margin: 0, fontSize: "1.05rem" }}>Your tools</h2>
+          <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+            {(tilePrefs.hidden || []).length > 0 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  const next = { ...tilePrefs, hidden: [] };
+                  setTilePrefs(next);
+                  saveTilePrefs(userKey, next);
+                }}
+              >
+                Show hidden ({tilePrefs.hidden.length})
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setEditingTiles((e) => !e)}
+            >
+              {editingTiles ? "Done" : "Customize"}
+            </button>
+          </div>
+        </div>
+
+        {loading && !summary ? (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(230px, 100%), 1fr))", gap: "0.75rem" }}>
+            {Array.from({ length: 4 }).map((_, i) => <SkeletonCard key={i} lines={2} />)}
+          </div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(230px, 100%), 1fr))", gap: "0.75rem" }}>
+            {computeOrderedVisibleTiles(tilePrefs, acctType, buysCredit).map((tile) => {
+              const isPinned = (tilePrefs.pinned || []).includes(tile.id);
+              const attCount = attentionData?.total ?? needsReviewCount ?? 0;
+              const apHandled = autopilotMeta?.metrics?.handledThisWeek ?? autopilotMeta?.metrics?.autoApprovedCount ?? 0;
+              const expWithin = warrantySummary?.expiringWithin30Days ?? 0;
+              const warTotal = warrantySummary?.active ?? 0;
+              const subUpcoming = subsSummary?.upcoming7DaysCount ?? subsSummary?.activeCount ?? 0;
+              const priceChanges = priceItems.filter((p) => Number(p.latestDeltaPct || 0) !== 0).length;
+              const budgetTotal = budgetStatus?.items?.length ?? 0;
+              const budgetOver = (budgetStatus?.items || []).filter((b) => Number(b.pctUsed || 0) >= 100).length;
+              const taxTotal = summary?.currencies?.[0]?.totalTax || "0.00";
+
+              let statusLine = tile.actionLabel;
+              if (tile.id === "bills_waiting") {
+                statusLine = attCount > 0 ? `${attCount} need you` : "All caught up — 0 waiting";
+              } else if (tile.id === "autopilot") {
+                statusLine = `${apHandled} bills handled this week`;
+              } else if (tile.id === "add_bills") {
+                statusLine = "Upload, photo, or batch";
+              } else if (tile.id === "due_suppliers") {
+                statusLine = "Track supplier credit & due dates";
+              } else if (tile.id === "gst") {
+                statusLine = `₹${taxTotal} tax this month`;
+              } else if (tile.id === "export_pack") {
+                statusLine = "Prepare this month's pack";
+              } else if (tile.id === "budgets") {
+                statusLine = budgetTotal > 0 ? `${budgetTotal - budgetOver} on track, ${budgetOver} over` : "Auto-budget ready";
+              } else if (tile.id === "subscriptions") {
+                statusLine = subUpcoming > 0 ? `${subUpcoming} active / upcoming` : "No renewals yet. Added automatically.";
+              } else if (tile.id === "warranty") {
+                statusLine = warTotal > 0 ? `${expWithin} expiring in 30 days` : "No warranties yet. Added from bills.";
+              } else if (tile.id === "prices") {
+                statusLine = priceChanges > 0 ? `${priceChanges} price changes` : "Watching supplier item prices";
+              } else if (tile.id === "insights") {
+                statusLine = guidance?.message || "Spot spending spikes and repeats";
+              } else if (tile.id === "assistant") {
+                statusLine = "Ask about your bills";
+              } else if (tile.id === "telegram") {
+                statusLine = "Connect or manage your bot";
+              }
+
+              return (
+                <div
+                  key={tile.id}
+                  className="subcard"
+                  style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: "0.5rem", minWidth: 0 }}
+                >
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem" }}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem", fontWeight: 600 }}>
+                        <Icon name={tile.icon} size={16} />
+                        <span>{tile.label}</span>
+                      </span>
+                      {isPinned && <span className="muted" style={{ fontSize: "0.75rem" }}>Pinned</span>}
+                    </div>
+                    <p className="muted" style={{ margin: "0.35rem 0 0", fontSize: "0.85rem" }}>
+                      {error && !summary ? (
+                        <button type="button" className="link-btn" onClick={loadSummary}>Retry</button>
+                      ) : (
+                        statusLine
+                      )}
+                    </p>
+                  </div>
+
+                  {tile.id === "assistant" && !editingTiles ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        setQuickAsk("");
+                        onNavigate?.("assistant");
+                      }}
+                      style={{ display: "flex", gap: "4px" }}
+                    >
+                      <input
+                        type="text"
+                        placeholder="Ask..."
+                        aria-label="Quick question for Assistant"
+                        value={quickAsk}
+                        onChange={(e) => setQuickAsk(e.target.value)}
+                        style={{ minWidth: 0, flex: 1, fontSize: "0.82rem", padding: "4px 8px" }}
+                      />
+                      <button type="submit" className="btn btn-primary btn-sm">Ask</button>
+                    </form>
+                  ) : editingTiles ? (
+                    <div style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          const curPinned = tilePrefs.pinned || [];
+                          const nextPinned = isPinned ? curPinned.filter((id) => id !== tile.id) : [...curPinned, tile.id];
+                          const next = { ...tilePrefs, pinned: nextPinned };
+                          setTilePrefs(next);
+                          saveTilePrefs(userKey, next);
+                        }}
+                      >
+                        {isPinned ? "Unpin" : "Pin"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Move ${tile.label} up`}
+                        onClick={() => {
+                          const next = { ...tilePrefs, order: moveTileInOrder(tilePrefs.order, tile.id, "up") };
+                          setTilePrefs(next);
+                          saveTilePrefs(userKey, next);
+                        }}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Move ${tile.label} down`}
+                        onClick={() => {
+                          const next = { ...tilePrefs, order: moveTileInOrder(tilePrefs.order, tile.id, "down") };
+                          setTilePrefs(next);
+                          saveTilePrefs(userKey, next);
+                        }}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          const next = { ...tilePrefs, hidden: [...(tilePrefs.hidden || []), tile.id] };
+                          setTilePrefs(next);
+                          saveTilePrefs(userKey, next);
+                        }}
+                      >
+                        Hide
+                      </button>
+                    </div>
+                  ) : (
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => onNavigate?.(...tile.target)}
+                      >
+                        {tile.actionLabel}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {guidance && guidance.enabled !== false && (
+        <section className="card" aria-label="This week spending guidance">
+          <div className="section-header" style={{ alignItems: "center", marginBottom: "0.5rem" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+              <span className="kpi-icon-chip kpi-icon-primary" aria-hidden="true">
+                <Icon name="sparkle" size={16} />
+              </span>
+              <h2 style={{ margin: 0, fontSize: "1.05rem" }}>This week</h2>
+              <StatusBadge
+                status={
+                  guidance.facts?.headline_status === "NORMAL"
+                    ? "CONFIRMED"
+                    : guidance.facts?.headline_status === "WATCH"
+                      ? "NEEDS_REVIEW"
+                      : guidance.facts?.headline_status === "UNUSUAL"
+                        ? "FAILED"
+                        : "PENDING"
+                }
+                label={guidance.facts?.headline_status || "LEARNING"}
+              />
+            </div>
+
+            <div className="button-row" style={{ flexWrap: "wrap" }}>
+              {(guidance.facts?.why_bills || []).length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  aria-expanded={guidanceWhyOpen}
+                  onClick={() => setGuidanceWhyOpen((v) => !v)}
+                >
+                  {guidanceWhyOpen ? "Hide Why?" : "Why?"}
+                </button>
+              )}
+              {(guidance.facts?.items || [])[0]?.category && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={snoozeBusy}
+                  onClick={() => handleSnoozeCategory(guidance.facts.items[0].category)}
+                >
+                  Snooze {guidance.facts.items[0].category}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <p style={{ margin: 0, fontSize: "0.98rem", fontWeight: 500 }}>
+            {guidance.message}
+          </p>
+
+          {guidanceWhyOpen && (guidance.facts?.why_bills || []).length > 0 && (
+            <ul className="issue-list" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
+              {guidance.facts.why_bills.map((b) => (
+                <li key={b.expenseId || `${b.vendorName}-${b.invoiceDate}`}>
+                  <strong>{b.vendorName}</strong>: {b.amountFormatted} ({b.category}, {b.invoiceDate})
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       <section className="card">
         <div className="section-header" style={{ alignItems: "center", marginBottom: "1rem" }}>

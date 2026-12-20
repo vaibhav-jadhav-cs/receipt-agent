@@ -79,6 +79,7 @@ from db import (
     save_chat_session,
 )
 from editable_fields import ValidationError, match_allowed_category, validate_draft_fields
+from guidance_engine import compose_deterministic_message, compute_guidance_facts
 from insights_engine import _detect_price_insights
 from llm_provider import (
     create_strands_model,
@@ -364,10 +365,67 @@ def _build_system_prompt(today_iso: str, *, allow_propose: bool = False) -> str:
         "- If the user does not specify a date range, default to the current month (Asia/Kolkata) using `resolve_relative_period('this month')` and explicitly state this in your answer.\n"
         "- Always state the exact filters used (period, category/vendor if any, included statuses).\n"
         "- If a tool returns zero matching items, say so plainly; never invent figures.\n"
+        "- NEVER invent bots, @handles, URLs, emails, or features. If unsure about what Receipt Agent can do, call `app_help`.\n"
         "- You have a strict budget of 6 tool calls per message; plan concise queries.\n"
         "- Do not give legal or tax filing advice; for GST totals, note that figures are based on extracted tax amounts and should be verified with an accountant."
         f"{draft_rule}"
     )
+
+
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]}]+", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_]{2,}")
+
+
+def _is_telegram_enabled() -> bool:
+    return os.environ.get("ENABLE_TELEGRAM", "false").strip().lower() in ("true", "1", "yes")
+
+
+def _telegram_bot_username() -> str:
+    return os.environ.get("TELEGRAM_BOT_USERNAME", "ReceiptAgentBot").strip().lstrip("@") or "ReceiptAgentBot"
+
+
+def sanitize_chat_output(text: str, *, tool_results: list[Any] | None = None) -> str:
+    """
+    Deterministic fail-closed output guard: replace any URL, email address, or @handle
+    not present in tool_results or the static allowlist with '[removed]'.
+    """
+    if not text:
+        return text
+
+    allowed_urls: set[str] = set()
+    allowed_emails: set[str] = set()
+    allowed_handles: set[str] = set()
+
+    if _is_telegram_enabled():
+        bot = _telegram_bot_username()
+        allowed_handles.add(f"@{bot}".lower())
+        allowed_urls.add(f"https://t.me/{bot}".lower())
+
+    if tool_results:
+        blob = json.dumps(tool_results, default=str)
+        for m in _URL_RE.findall(blob):
+            allowed_urls.add(m.rstrip(".,;:!?").lower())
+        for m in _EMAIL_RE.findall(blob):
+            allowed_emails.add(m.lower())
+        for m in _HANDLE_RE.findall(blob):
+            allowed_handles.add(m.lower())
+
+    cleaned = _URL_RE.sub(
+        lambda match: match.group(0)
+        if match.group(0).rstrip(".,;:!?").lower() in allowed_urls
+        else "[removed]",
+        text,
+    )
+    cleaned = _EMAIL_RE.sub(
+        lambda match: match.group(0) if match.group(0).lower() in allowed_emails else "[removed]",
+        cleaned,
+    )
+    cleaned = _HANDLE_RE.sub(
+        lambda match: match.group(0) if match.group(0).lower() in allowed_handles else "[removed]",
+        cleaned,
+    )
+    return cleaned
 
 
 def _safe_optional_table(getter: Callable[[], str]) -> str | None:
@@ -1554,6 +1612,173 @@ def build_user_chat_tools(
 
         tools_list.append(propose_expense)
 
+    @tool
+    def app_help(topic: str = "") -> str:
+        """
+        Return an accurate, static summary of what Receipt Agent can do (uploading bills,
+        dashboard, GST report, exports, warranty, price watch, budgets, subscriptions, and Telegram).
+        """
+        limit_err = _begin_call("app_help", ["topic"])
+        if limit_err:
+            return limit_err
+        telegram_enabled = _is_telegram_enabled()
+        bot = _telegram_bot_username()
+        capabilities: dict[str, Any] = {
+            "topic": str(topic or "overview").strip() or "overview",
+            "features": [
+                "Uploading bills (drag-and-drop, camera, clipboard paste for JPG, PNG, PDF up to 10 MB)",
+                "Dashboard & spend analytics (by category, vendor, payment method, tag, and month)",
+                "GST breakup & GST Summary report (CGST, SGST, IGST, cess)",
+                "Exports (CSV, XLSX GST register, and Accountant Pack ZIP)",
+                "Warranty Vault (durable item tracking and expiry reminders)",
+                "Price Watch (unit price memory and price change alerts)",
+                "Budgets (monthly category and total spend budgets)",
+                "Subscriptions (recurring spend tracking and renewal reminders)",
+                "Speak-to-fix voice editing and natural-language Chat Q&A",
+            ],
+            "telegramEnabled": telegram_enabled,
+        }
+        if telegram_enabled:
+            capabilities["telegram"] = {
+                "botHandle": f"@{bot}",
+                "url": f"https://t.me/{bot}",
+                "linkInstructions": "Open Settings -> Connect Telegram Bot in the web app.",
+                "commands": ["/start", "/help", "/summary", "/subscriptions", "/warranties", "/unlink"],
+            }
+        else:
+            capabilities["telegram"] = "Telegram bot integration is currently disabled."
+        state["toolResults"].append({"tool": "app_help", "result": capabilities})
+        return json.dumps(capabilities)
+
+    @tool
+    def guidance_summary() -> str:
+        """
+        Compute deterministic zero-setup Adaptive Guidance for the current week
+        (spending normal/watch/unusual, one-off outliers, category deltas, and month-end projection).
+        """
+        limit_err = _begin_call("guidance_summary", [])
+        if limit_err:
+            return limit_err
+        today = ist_today()
+        from_date = (today - timedelta(days=400)).isoformat()
+        to_date = today.isoformat()
+        rows = _read_expenses_window(from_date, to_date)
+        lang = "en"
+        snoozed: list[str] = []
+        prefs_tbl = _safe_optional_table(get_user_prefs_table_name)
+        if prefs_tbl:
+            p_item = get_dynamodb_resource().Table(prefs_tbl).get_item(Key={"userId": user_id}).get("Item") or {}
+            lang = str(p_item.get("guidanceLanguage") or "en")
+            snoozed = list(p_item.get("guidanceSnoozedCategories") or [])
+        facts = compute_guidance_facts(rows, today, snoozed_categories=snoozed)
+        message = compose_deterministic_message(facts, language=lang)
+        out = {"message": message, "facts": facts}
+        state["toolResults"].append({"tool": "guidance_summary", "result": out})
+        return json.dumps(out, default=str)
+
+    @tool
+    def batch_status(batch_id: str = "") -> str:
+        """
+        Return read-only progress and output summary for the user's latest or specified One-Tap Outputs batch.
+        """
+        limit_err = _begin_call("batch_status", ["batch_id"])
+        if limit_err:
+            return limit_err
+        batches_tbl = os.environ.get("BATCHES_TABLE", "").strip()
+        items_tbl = os.environ.get("BATCH_ITEMS_TABLE", "").strip()
+        if not batches_tbl or not items_tbl:
+            return json.dumps({"available": False, "message": "Batches are not configured."})
+        ddb = get_dynamodb_resource()
+        bid = str(batch_id or "").strip()
+        if bid:
+            batch = ddb.Table(batches_tbl).get_item(Key={"userId": user_id, "batchId": bid}).get("Item")
+        else:
+            all_b = ddb.Table(batches_tbl).query(KeyConditionExpression=Key("userId").eq(user_id)).get("Items") or []
+            all_b.sort(key=lambda b: str(b.get("createdAt") or ""), reverse=True)
+            batch = all_b[0] if all_b else None
+        if not batch:
+            return json.dumps({"found": False, "message": "No batches found yet."})
+        bid = str(batch["batchId"])
+        raw_items = ddb.Table(items_tbl).query(
+            KeyConditionExpression=Key("userId").eq(user_id) & Key("itemSk").begins_with(f"{bid}#")
+        ).get("Items") or []
+        out = {
+            "found": True,
+            "batchId": bid,
+            "title": batch.get("title"),
+            "status": batch.get("status"),
+            "itemCount": len(raw_items),
+            "outputsCount": len(batch.get("outputs") or []),
+        }
+        state["toolResults"].append({"tool": "batch_status", "result": out})
+        return json.dumps(out, default=str)
+
+    @tool
+    def autopilot_status() -> str:
+        """Read-only tool returning the user's Autopilot level, safety limit, autopilot rate, and time saved."""
+        from autopilot_policy import compute_autopilot_metrics, normalize_autopilot_settings
+
+        ddb = boto3.resource("dynamodb")
+        prefs_tbl = os.environ.get("USER_PREFS_TABLE", "").strip()
+        audit_tbl = os.environ.get("AUTOPILOT_AUDIT_TABLE", "").strip()
+        pref = ddb.Table(prefs_tbl).get_item(Key={"userId": user_id}).get("Item") or {} if prefs_tbl else {}
+        settings = normalize_autopilot_settings(pref.get("autopilotSettings"))
+        audits: list[dict[str, Any]] = []
+        if audit_tbl:
+            resp = ddb.Table(audit_tbl).query(KeyConditionExpression=Key("userId").eq(user_id), ScanIndexForward=False, Limit=100)
+            audits = [serialize_dynamodb_item(it) for it in (resp.get("Items") or [])]
+        exps, _ = query_user_expenses_capped(os.environ["EXPENSES_TABLE"], user_id, max_scan=500)
+        visible = [e for e in exps if not e.get("hidden")]
+        needs_rev = sum(1 for e in visible if e.get("status") == "NEEDS_REVIEW")
+        metrics = compute_autopilot_metrics(audits, len(visible), needs_rev)
+        return json.dumps({
+            "optedIn": settings["optedIn"],
+            "level": settings["level"],
+            "trustState": settings["trustState"],
+            "safetyLimitInr": settings["safetyLimitInr"],
+            **metrics,
+        })
+
+    @tool
+    def autopilot_activity(limit: int = 10) -> str:
+        """Read-only tool returning recent Autopilot actions (with rule, reason, and undo status)."""
+        audit_tbl = os.environ.get("AUTOPILOT_AUDIT_TABLE", "").strip()
+        if not audit_tbl:
+            return json.dumps({"items": []})
+        cap = max(1, min(int(limit or 10), 25))
+        ddb = boto3.resource("dynamodb")
+        resp = ddb.Table(audit_tbl).query(KeyConditionExpression=Key("userId").eq(user_id), ScanIndexForward=False, Limit=cap)
+        items = [
+            {
+                "auditId": it.get("auditId"),
+                "what": it.get("what"),
+                "why": it.get("why"),
+                "time": it.get("time"),
+                "undone": bool(it.get("undone", False)),
+            }
+            for it in (resp.get("Items") or [])
+        ]
+        return json.dumps({"items": items})
+
+    @tool
+    def my_setup() -> str:
+        """
+        Read-only tool returning a summary of the user's My Setup choices (account type,
+        Autopilot safety limit, enabled features, language, and notification channels).
+        Never modifies settings.
+        """
+        from setup_presets import build_setup_summary
+
+        limit_err = _begin_call("my_setup", [])
+        if limit_err:
+            return limit_err
+        prefs_tbl = _safe_optional_table(get_user_prefs_table_name)
+        pref = get_dynamodb_resource().Table(prefs_tbl).get_item(Key={"userId": user_id}).get("Item") or {} if prefs_tbl else {}
+        summary = build_setup_summary(pref)
+        state["toolResults"].append({"tool": "my_setup", "result": summary})
+        return json.dumps(summary)
+
+    tools_list.extend([app_help, my_setup, guidance_summary, batch_status, autopilot_status, autopilot_activity])
     return tools_list
 
 
@@ -1730,10 +1955,14 @@ def run_chat_turn(
         try:
             answer, token_usage = future.result(timeout=remaining)
             executor.shutdown(wait=False)
+            safe_answer = sanitize_chat_output(
+                answer or "I could not generate a response from your expense data.",
+                tool_results=state["toolResults"],
+            )
             return {
                 "ok": True,
                 "sessionId": session_id,
-                "answer": answer or "I could not generate a response from your expense data.",
+                "answer": safe_answer,
                 "filtersUsed": state["filtersUsed"],
                 "citations": state["citations"],
                 "artifacts": state["artifacts"],

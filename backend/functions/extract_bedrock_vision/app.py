@@ -47,13 +47,15 @@ _SYSTEM_PROMPT = (
     "- Use Indian formats and day-first dates (DD/MM/YYYY -> ISO yyyy-mm-dd).\n"
     "- Return null for any field that is missing or unreadable; never guess or fabricate values.\n"
     "- Never invent line items; return an empty list [] if line items are not legible.\n"
+    "- Extract ALL GST tax slabs into `taxSlabs` (e.g. 2.5%, 6%, 9%, 14%, 18%, 28% for CGST/SGST/IGST/CESS) — do not stop after the first slab.\n"
+    "- Extract `roundOff` if printed (signed decimal string like '0.26' or '-0.45', or null).\n"
     "- Report honest 0-100 confidence scores per key field."
 )
 
 _USER_PROMPT = (
     "Extract all structured receipt fields from this document by calling the "
     f"`{_TOOL_NAME}` tool. Return monetary amounts as decimal strings without currency symbols "
-    "(e.g. '1250.50') and dates in yyyy-mm-dd format."
+    "(e.g. '1250.50') and dates in yyyy-mm-dd format. Include ALL GST tax slabs in `taxSlabs`."
 )
 
 _TOOL_CONFIG: dict[str, Any] = {
@@ -73,8 +75,23 @@ _TOOL_CONFIG: dict[str, Any] = {
                             "currency": {"type": ["string", "null"]},
                             "subtotal": {"type": ["string", "number", "null"]},
                             "tax": {"type": ["string", "number", "null"]},
+                            "roundOff": {"type": ["string", "number", "null"]},
                             "total": {"type": ["string", "number", "null"]},
                             "gstin": {"type": ["string", "null"]},
+                            "taxSlabs": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "rate": {"type": ["string", "number", "null"]},
+                                        "taxableValue": {"type": ["string", "number", "null"]},
+                                        "cgst": {"type": ["string", "number", "null"]},
+                                        "sgst": {"type": ["string", "number", "null"]},
+                                        "igst": {"type": ["string", "number", "null"]},
+                                        "cess": {"type": ["string", "number", "null"]},
+                                    },
+                                },
+                            },
                             "lineItems": {
                                 "type": "array",
                                 "items": {
@@ -221,7 +238,37 @@ def validate_and_normalize_bedrock_output(
 
     subtotal = _parse_money_value(tool_input.get("subtotal"))
     tax = _parse_money_value(tool_input.get("tax"))
+    raw_round_off = tool_input.get("roundOff")
+    round_off: Decimal | None = None
+    if raw_round_off is not None:
+        round_off_str = str(raw_round_off).strip()
+        is_neg = round_off_str.startswith("-")
+        parsed_ro = _parse_money_value(raw_round_off)
+        if parsed_ro is not None:
+            round_off = (-abs(parsed_ro)) if is_neg else parsed_ro
     total = _parse_money_value(tool_input.get("total"))
+
+    raw_slabs = tool_input.get("taxSlabs")
+    tax_slabs: list[dict[str, Any]] = []
+    comp_sums: dict[str, Decimal | None] = {k: None for k in ("cgst", "sgst", "igst", "cess")}
+    if isinstance(raw_slabs, list):
+        for slab in raw_slabs:
+            if not isinstance(slab, dict):
+                raise BedrockSchemaError("Each taxSlab must be an object.")
+            parsed_slab = {
+                "rate": _parse_money_value(slab.get("rate")),
+                "taxableValue": _parse_money_value(slab.get("taxableValue")),
+                "cgst": _parse_money_value(slab.get("cgst")),
+                "sgst": _parse_money_value(slab.get("sgst")),
+                "igst": _parse_money_value(slab.get("igst")),
+                "cess": _parse_money_value(slab.get("cess")),
+            }
+            if any(parsed_slab[k] is not None for k in ("cgst", "sgst", "igst", "cess")):
+                tax_slabs.append(parsed_slab)
+                for ck in ("cgst", "sgst", "igst", "cess"):
+                    val = parsed_slab[ck]
+                    if val is not None and val >= Decimal("0"):
+                        comp_sums[ck] = ((comp_sums[ck] or Decimal("0")) + val).quantize(Decimal("0.01"))
 
     raw_gstin = _clean_str(tool_input.get("gstin"))
     gstin = extract_gstin([raw_gstin]) if raw_gstin else None
@@ -267,7 +314,14 @@ def validate_and_normalize_bedrock_output(
         "currency": currency,
         "subtotal": subtotal,
         "tax": tax,
+        "roundOff": round_off,
         "total": total,
+        "cgst": comp_sums["cgst"],
+        "sgst": comp_sums["sgst"],
+        "igst": comp_sums["igst"],
+        "cess": comp_sums["cess"],
+        "taxSlabs": tax_slabs,
+        "taxBreakupSource": "VISION" if tax_slabs else "NONE",
         "gstin": gstin,
         "lineItems": line_items,
         "fieldConfidence": field_confidence,

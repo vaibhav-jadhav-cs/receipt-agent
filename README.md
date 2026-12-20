@@ -1,6 +1,12 @@
-# Receipt Agent (Steps 1–5 of 6)
+# Receipt Agent
 
 AI receipt and invoice automation app for small shops, freelancers, and personal expense tracking.
+
+## Live Demo
+
+- **Public App URL:** https://main.d1cbeqf2fvqn5t.amplifyapp.com
+- **Sign-Up Note:** Sign up with any email; a verification code is emailed to you.
+- **Demo Environment Note:** The live demo runs on a dev stack (`us-east-1`, Amazon Cognito + API Gateway + Step Functions + Textract) with an AI provider daily/rate quota.
 
 **Current Scope:**
 - **Step 1 (Upload & Auth):** Cognito sign-up/verification/sign-in (`aws-amplify` v6), presigned S3 uploads (`POST /receipts/presign`), and receipt listing (`GET /receipts`).
@@ -124,6 +130,9 @@ All Lambda functions target `Architectures: [x86_64]` and `Runtime: python3.12`.
 
 **Recommended on Windows (no Docker required):**
 ```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest backend/tests -q
 .\scripts\build.ps1
 ```
 *(In Git Bash / WSL / macOS / Linux, run `./scripts/build.sh` instead.)*

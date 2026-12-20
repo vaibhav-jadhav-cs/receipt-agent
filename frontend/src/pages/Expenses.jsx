@@ -12,10 +12,12 @@ import {
   updateExpense,
 } from "../api/client";
 import CategoryBadge from "../components/CategoryBadge";
+import FilterDrawer from "../components/FilterDrawer";
 import RecategorizeDialog from "../components/RecategorizeDialog";
 import ShopAvatar from "../components/ShopAvatar";
 import SpeakToFix from "../components/SpeakToFix";
 import { formatDraftExpiryCountdown } from "../utils/chatDrafts";
+import { formatInrIndian } from "../utils/autopilotUi";
 
 const STATUS_OPTIONS = ["ALL", "NEEDS_REVIEW", "VALIDATED", "CONFIRMED"];
 const TYPE_OPTIONS = ["ALL", "BUSINESS", "PERSONAL", "UNSET"];
@@ -141,6 +143,7 @@ export default function Expenses({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [savingId, setSavingId] = useState("");
+  const [filterDrawerOpen, setFilterDrawerOpen] = useState(false);
 
   // Selection & bulk bar state
   const [selectedIds, setSelectedIds] = useState([]);
@@ -783,22 +786,73 @@ export default function Expenses({
         ))}
       </datalist>
 
-      {/* Search & Filters */}
-      <div className="card" style={{ background: "#f9fafb", marginBottom: "1rem" }}>
-        <div className="form-two-col">
-          <div className="field">
-            <label htmlFor="expense-search-q">Search</label>
-            <input
-              id="expense-search-q"
-              type="search"
-              placeholder="Search vendor, notes, tags, project, invoice, items..."
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-            />
-          </div>
+      {/* Search & Quick Chips + FilterDrawer */}
+      <div className="card" style={{ background: "var(--surface-subtle, #f9fafb)", marginBottom: "1rem" }}>
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            id="expense-search-q"
+            type="search"
+            aria-label="Search bills"
+            placeholder="Search supplier, notes, tags, invoice..."
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            style={{ flex: "1 1 240px" }}
+          />
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setFilterDrawerOpen(true)}
+          >
+            Filters{activeFilterChips.length > 0 ? ` (${activeFilterChips.length})` : ""}
+          </button>
+        </div>
 
+        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "0.65rem", alignItems: "center" }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${fromDate ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => {
+              if (fromDate) {
+                setFromDate("");
+                setToDate("");
+              } else {
+                const d = new Date();
+                const yyyy = d.getFullYear();
+                const mm = String(d.getMonth() + 1).padStart(2, "0");
+                setFromDate(`${yyyy}-${mm}-01`);
+                setToDate("");
+              }
+            }}
+          >
+            This month
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${statusFilter === "NEEDS_REVIEW" ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => setStatusFilter((s) => (s === "NEEDS_REVIEW" ? "ALL" : "NEEDS_REVIEW"))}
+          >
+            Needs attention
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${paymentMethodFilter === "UPI" ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => setPaymentMethodFilter((p) => (p === "UPI" ? "ALL" : "UPI"))}
+          >
+            UPI
+          </button>
+          <span className="muted" style={{ marginLeft: "auto", fontSize: "0.86rem", fontVariantNumeric: "tabular-nums" }}>
+            {expenses.length} bills · {formatInrIndian(expenses.reduce((acc, row) => acc + Number(row.total || 0), 0))}
+          </span>
+        </div>
+
+        <FilterDrawer
+          open={filterDrawerOpen}
+          title="Filter bills"
+          onClose={() => setFilterDrawerOpen(false)}
+          onClearAll={clearAllFilters}
+        >
           <div className="field">
-            <label htmlFor="expense-tag-add">Filter by Tag (AND)</label>
+            <label htmlFor="expense-tag-add">Tags</label>
             <div className="button-row">
               <input
                 id="expense-tag-add"
@@ -823,186 +877,142 @@ export default function Expenses({
               </button>
             </div>
           </div>
-        </div>
 
-        <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center", marginTop: "0.75rem" }}>
-          <label htmlFor="expense-status-filter" className="muted" style={{ margin: 0 }}>
-            Status:
-          </label>
-          <select
-            id="expense-status-filter"
-            className="select-input"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-          >
-            {STATUS_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-status-filter">Status</label>
+            <select
+              id="expense-status-filter"
+              className="select-input"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+            >
+              {STATUS_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-type-filter" className="muted" style={{ margin: 0 }}>
-            Type:
-          </label>
-          <select
-            id="expense-type-filter"
-            className="select-input"
-            value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
-          >
-            {TYPE_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt === "UNSET" ? "Unset" : opt}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-type-filter">Expense type</label>
+            <select
+              id="expense-type-filter"
+              className="select-input"
+              value={typeFilter}
+              onChange={(e) => setTypeFilter(e.target.value)}
+            >
+              {TYPE_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>{opt === "UNSET" ? "Unset" : opt}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-reimb-filter" className="muted" style={{ margin: 0 }}>
-            Reimbursable:
-          </label>
-          <select
-            id="expense-reimb-filter"
-            className="select-input"
-            value={reimbFilter}
-            onChange={(e) => setReimbFilter(e.target.value)}
-          >
-            {REIMB_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-reimb-filter">Reimbursable</label>
+            <select
+              id="expense-reimb-filter"
+              className="select-input"
+              value={reimbFilter}
+              onChange={(e) => setReimbFilter(e.target.value)}
+            >
+              {REIMB_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-category-filter" className="muted" style={{ margin: 0 }}>
-            Category:
-          </label>
-          <select
-            id="expense-category-filter"
-            className="select-input"
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-          >
-            <option value="ALL">ALL</option>
-            <option value="__UNCATEGORISED__">Uncategorised</option>
-            {categories.map((cat) => (
-              <option key={cat.categoryName} value={cat.categoryName}>
-                {cat.categoryName}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-category-filter">Category</label>
+            <select
+              id="expense-category-filter"
+              className="select-input"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+            >
+              <option value="ALL">ALL</option>
+              <option value="__UNCATEGORISED__">Uncategorised</option>
+              {categories.map((cat) => (
+                <option key={cat.categoryName} value={cat.categoryName}>{cat.categoryName}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-source-filter" className="muted" style={{ margin: 0 }}>
-            Cat. Source:
-          </label>
-          <select
-            id="expense-source-filter"
-            className="select-input"
-            value={sourceFilter}
-            onChange={(e) => setSourceFilter(e.target.value)}
-          >
-            {SOURCE_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-source-filter">Category set by</label>
+            <select
+              id="expense-source-filter"
+              className="select-input"
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+            >
+              {SOURCE_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-doctype-filter" className="muted" style={{ margin: 0 }}>
-            Doc Type:
-          </label>
-          <select
-            id="expense-doctype-filter"
-            className="select-input"
-            value={docTypeFilter}
-            onChange={(e) => setDocTypeFilter(e.target.value)}
-          >
-            {DOC_TYPE_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-doctype-filter">Bill type</label>
+            <select
+              id="expense-doctype-filter"
+              className="select-input"
+              value={docTypeFilter}
+              onChange={(e) => setDocTypeFilter(e.target.value)}
+            >
+              {DOC_TYPE_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-pm-filter" className="muted" style={{ margin: 0 }}>
-            Payment:
-          </label>
-          <select
-            id="expense-pm-filter"
-            className="select-input"
-            value={paymentMethodFilter}
-            onChange={(e) => setPaymentMethodFilter(e.target.value)}
-          >
-            {PAYMENT_METHOD_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-pm-filter">Payment method</label>
+            <select
+              id="expense-pm-filter"
+              className="select-input"
+              value={paymentMethodFilter}
+              onChange={(e) => setPaymentMethodFilter(e.target.value)}
+            >
+              {PAYMENT_METHOD_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-refund-filter" className="muted" style={{ margin: 0 }}>
-            Refund:
-          </label>
-          <select
-            id="expense-refund-filter"
-            className="select-input"
-            value={refundStatusFilter}
-            onChange={(e) => setRefundStatusFilter(e.target.value)}
-          >
-            {REFUND_STATUS_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
-          </select>
+          <div className="field">
+            <label htmlFor="expense-refund-filter">Refund status</label>
+            <select
+              id="expense-refund-filter"
+              className="select-input"
+              value={refundStatusFilter}
+              onChange={(e) => setRefundStatusFilter(e.target.value)}
+            >
+              {REFUND_STATUS_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+            </select>
+          </div>
 
-          <label htmlFor="expense-from" className="muted" style={{ margin: 0 }}>
-            From:
-          </label>
-          <input
-            id="expense-from"
-            type="date"
-            className="select-input"
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
-          />
+          <div className="form-two-col">
+            <div className="field">
+              <label htmlFor="expense-from">From</label>
+              <input id="expense-from" type="date" className="select-input" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="expense-to">To</label>
+              <input id="expense-to" type="date" className="select-input" value={toDate} onChange={(e) => setToDate(e.target.value)} />
+            </div>
+          </div>
 
-          <label htmlFor="expense-to" className="muted" style={{ margin: 0 }}>
-            To:
-          </label>
-          <input
-            id="expense-to"
-            type="date"
-            className="select-input"
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
-          />
-
-          <label htmlFor="expense-min-amt" className="muted" style={{ margin: 0 }}>
-            Min:
-          </label>
-          <input
-            id="expense-min-amt"
-            type="text"
-            inputMode="decimal"
-            className="select-input table-input-sm"
-            placeholder="0"
-            value={minAmount}
-            onChange={(e) => setMinAmount(e.target.value)}
-          />
-
-          <label htmlFor="expense-max-amt" className="muted" style={{ margin: 0 }}>
-            Max:
-          </label>
-          <input
-            id="expense-max-amt"
-            type="text"
-            inputMode="decimal"
-            className="select-input table-input-sm"
-            placeholder="Any"
-            value={maxAmount}
-            onChange={(e) => setMaxAmount(e.target.value)}
-          />
+          <div className="form-two-col">
+            <div className="field">
+              <label htmlFor="expense-min-amt">Min ₹</label>
+              <input id="expense-min-amt" type="text" inputMode="decimal" className="select-input" placeholder="0" value={minAmount} onChange={(e) => setMinAmount(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="expense-max-amt">Max ₹</label>
+              <input id="expense-max-amt" type="text" inputMode="decimal" className="select-input" placeholder="Any" value={maxAmount} onChange={(e) => setMaxAmount(e.target.value)} />
+            </div>
+          </div>
 
           <label className="checkbox-inline" htmlFor="expense-missing-breakup-filter">
             <input
@@ -1013,7 +1023,7 @@ export default function Expenses({
             />
             <span>GST breakup missing</span>
           </label>
-        </div>
+        </FilterDrawer>
 
         {activeFilterChips.length > 0 && (
           <div className="filter-chip-row" style={{ marginTop: "0.75rem" }}>

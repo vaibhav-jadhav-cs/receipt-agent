@@ -76,6 +76,31 @@ def is_valid_gstin(raw_gstin: str | None) -> tuple[bool, str | None]:
     return True, None
 
 
+def classify_gstin_issue(raw_gstin: str | None) -> tuple[str | None, str | None]:
+    """
+    Two-level GSTIN classifier:
+      - (None, None): empty or completely valid
+      - ("GSTIN_FORMAT_INVALID", reason): wrong length, pattern, or state code (01-38)
+      - ("GSTIN_CHECKSUM_MISMATCH", "GSTIN could not be verified, please check the number"): format valid, checksum wrong
+    """
+    if not isinstance(raw_gstin, str) or not raw_gstin.strip():
+        return None, None
+
+    gstin = raw_gstin.strip().upper()
+    if not _GSTIN_FULL_RE.match(gstin):
+        return "GSTIN_FORMAT_INVALID", "GSTIN must match the 15-character Indian format (e.g. 29ABCDE1234F1Z5)."
+
+    state_code = gstin[:2]
+    if state_code not in VALID_GSTIN_STATE_CODES:
+        return "GSTIN_FORMAT_INVALID", f"GSTIN state code '{state_code}' is outside the valid 01-38 range."
+
+    expected_check = compute_gstin_check_char(gstin[:14])
+    if gstin[14] != expected_check:
+        return "GSTIN_CHECKSUM_MISMATCH", "GSTIN could not be verified, please check the number"
+
+    return None, None
+
+
 def is_missing_gst_breakup(expense: dict[str, Any]) -> bool:
     """
     Return True when an expense carries tax (> 0) or a GSTIN (with unknown/positive tax)
@@ -172,6 +197,7 @@ def validate_expense(
     invoice_date_raw = extraction.get("invoiceDate")
     subtotal = _to_decimal(extraction.get("subtotal"))
     tax = _to_decimal(extraction.get("tax"))
+    round_off = _to_decimal(extraction.get("roundOff"))
     total = _to_decimal(extraction.get("total"))
     taxable_value = _to_decimal(extraction.get("taxableValue"))
     cgst = _to_decimal(extraction.get("cgst"))
@@ -179,6 +205,7 @@ def validate_expense(
     igst = _to_decimal(extraction.get("igst"))
     cess = _to_decimal(extraction.get("cess"))
     rates = extraction.get("rates") if isinstance(extraction.get("rates"), dict) else {}
+    tax_slabs = extraction.get("taxSlabs") if isinstance(extraction.get("taxSlabs"), list) else []
     gstin = extraction.get("gstin")
     line_items = extraction.get("lineItems") or []
     field_conf = extraction.get("fieldConfidence") or {}
@@ -230,9 +257,10 @@ def validate_expense(
                 ),
             )
 
-    # 6. Subtotal + tax vs total
+    # 6. Check 1 (document consistency): Subtotal + tax + roundOff vs total
+    doc_consistent = False
     if subtotal is not None and tax is not None and total is not None:
-        expected_total = subtotal + tax
+        expected_total = subtotal + tax + (round_off or Decimal("0"))
         tolerance = _tolerance_for(total)
         if abs(expected_total - total) > tolerance:
             _add_issue(
@@ -244,6 +272,8 @@ def validate_expense(
                     f"does not match total ({format(total, 'f')})."
                 ),
             )
+        else:
+            doc_consistent = True
 
     # 6b-6f. GST tax breakup validation rules
     present_tax_components = [c for c in (cgst, sgst, igst, cess) if c is not None]
@@ -273,21 +303,30 @@ def validate_expense(
             "IGST cannot normally appear together with CGST or SGST on the same invoice.",
         )
 
+    # Check 2 (breakup completeness): sum of extracted slabs/components vs printed total tax
     if tax is not None and present_tax_components:
         comp_sum = sum(present_tax_components, Decimal("0"))
         comp_tol = _tolerance_for(tax)
         if abs(comp_sum - tax) > comp_tol:
-            _add_issue(
-                "TAX_COMPONENT_SUM_MISMATCH",
-                "WARNING",
-                "tax",
-                (
-                    f"Tax breakup total ({format(comp_sum, 'f')}) does not match "
-                    f"printed tax ({format(tax, 'f')})."
-                ),
-            )
+            if doc_consistent and comp_sum < tax - comp_tol:
+                _add_issue(
+                    "TAX_BREAKUP_INCOMPLETE",
+                    "WARNING",
+                    "tax",
+                    "The tax split could not be fully read; totals are consistent",
+                )
+            else:
+                _add_issue(
+                    "TAX_COMPONENT_SUM_MISMATCH",
+                    "WARNING",
+                    "tax",
+                    (
+                        f"Tax breakup total ({format(comp_sum, 'f')}) does not match "
+                        f"printed tax ({format(tax, 'f')})."
+                    ),
+                )
 
-    if taxable_value is not None and taxable_value > Decimal("0"):
+    if taxable_value is not None and taxable_value > Decimal("0") and len(tax_slabs) <= 1:
         # Half-paise rounding tolerance in percentage points for small taxable values.
         rounding_pct = (Decimal("0.005") / taxable_value) * Decimal("100")
         rate_tol = max(Decimal("0.5"), rounding_pct)

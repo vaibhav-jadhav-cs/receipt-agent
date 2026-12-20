@@ -198,7 +198,7 @@ def test_pdf_smoke_with_hindi_emoji_and_total_reconciliation() -> None:
 
     xlsx_bytes = build_xlsx_bytes(items, from_date="2026-12-01", to_date="2026-12-31", status_filter="CONFIRMED")
     wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
-    assert "रमेश किराना 🧾 Store <One> & Sons" in str(wb["Expenses"].cell(row=2, column=2).value)
+    assert "रमेश किराना 🧾 Store <One> & Sons" in str(wb["GST Register"].cell(row=2, column=4).value)
 
 
 def _setup_pack_env(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any, Any, Any]:
@@ -383,27 +383,37 @@ def test_accountant_pack_zip_structure_credit_prefix_missing_files_and_idempoten
     with zipfile.ZipFile(io.BytesIO(zip_obj), "r") as zf:
         assert zf.testzip() is None
         names = set(zf.namelist())
-        assert {"README.txt", "GST_register.xlsx", "Summary.pdf", "index.csv", "missing_files.txt"}.issubset(names)
-        readme = zf.read("README.txt").decode("utf-8")
+        assert {
+            "README_FOR_CA.txt",
+            "01_CA_Workbook/CA_Pack_2026-12.xlsx",
+            "Summary_2026-12.pdf",
+            "04_CSV_Tally_Import/Purchase_Register_GSTR2B.csv",
+            "04_CSV_Tally_Import/Tally_Purchase_Vouchers_2026-12.xml",
+            "missing_files.txt",
+        }.issubset(names)
+        readme = zf.read("README_FOR_CA.txt").decode("utf-8")
         assert "Prepared from extracted data for your accountant. Not a GST return. Verify before filing." in readme
+        assert "ATTACH BEFORE SENDING TO CA" in readme
+        assert "Monthly Sales Register / GSTR-1 data" in readme
         assert "non-Latin character(s)" in readme
 
-        # Original uploaded bytes archived (never preprocessed)
-        orig_entries = [n for n in names if n.startswith("receipts/2026-12/Groceries/") and n.endswith(".jpg")]
+        # Original uploaded bytes archived cleanly under 02_Purchase_Bills/ (never preprocessed)
+        orig_entries = [n for n in names if n.startswith("02_Purchase_Bills/") and n.endswith(".jpg")]
         assert len(orig_entries) == 1
         assert zf.read(orig_entries[0]) == b"JPG_ORIG_1"
+        assert orig_entries[0].endswith("_500.00.jpg")
 
-        # Credit note gets CN_ prefix
-        cn_entries = [n for n in names if n.startswith("receipts/2026-12/Shopping/CN_")]
-        assert len(cn_entries) == 1
+        # Credit note bill file archived cleanly as well
+        pdf_entries = [n for n in names if n.startswith("02_Purchase_Bills/") and n.endswith(".pdf")]
+        assert len(pdf_entries) == 1
 
         # Missing image listed gracefully
         missing = zf.read("missing_files.txt").decode("utf-8")
         assert "rec-3" in missing
 
-        # Formula injection safe index.csv
-        idx_text = zf.read("index.csv").decode("utf-8-sig")
-        rows = list(csv.reader(io.StringIO(idx_text)))
+        # Formula injection safe CSV register in 04_CSV_Tally_Import
+        csv_text = zf.read("04_CSV_Tally_Import/Purchase_Register_GSTR2B.csv").decode("utf-8-sig")
+        rows = list(csv.reader(io.StringIO(csv_text)))
         assert any(r[3] == "'=SUM(1,2)" for r in rows[1:])
 
 
@@ -518,3 +528,271 @@ def test_part_a_iam_and_s3_lifecycle_scoping() -> None:
     assert any("uploads/*" in r for r in read_s3_resources)
     assert not any("processed/*" in r for r in read_s3_resources)
     assert any("exports/*" in r for r in write_s3_resources)
+
+
+def test_ca_filing_workbook_sheets_headers_formulas_rcm_hsn_and_flags() -> None:
+    """Verify all 6 CA Filing sheets, exact headers, SUM() totals, rate breakup, RCM, HSN_Summary, and GSTIN/180-day flags."""
+    from datetime import date as _date
+
+    from ca_filing_workbook import (
+        CA_FILING_SHEETS,
+        CREDIT_DEBIT_NOTES_HEADERS,
+        EXPENSES_NONSTOCK_HEADERS,
+        GSTR3B_HEADERS,
+        HSN_SUMMARY_HEADERS,
+        PURCHASE_REGISTER_HEADERS,
+        build_ca_filing_xlsx_bytes,
+        compute_filing_readiness,
+    )
+
+    items = [
+        # 1. Valid B2B multi-slab Purchase bill (credit, >= 150 days unpaid!)
+        {
+            "expenseId": "pur-1",
+            "receiptId": "rec-p1",
+            "vendorName": "Krishna Trading Co",
+            "gstin": "27AAKCK4812P1Z5",
+            "invoiceNumber": "KTC/101",
+            "invoiceDate": "2026-06-01",
+            "dueDate": "2026-06-16",
+            "currency": "INR",
+            "subtotal": Decimal("2000.00"),
+            "taxableValue": Decimal("2000.00"),
+            "cgst": Decimal("115.00"),
+            "sgst": Decimal("115.00"),
+            "igst": Decimal("0.00"),
+            "cess": Decimal("0.00"),
+            "roundOff": Decimal("0.50"),
+            "tax": Decimal("230.00"),
+            "total": Decimal("2230.50"),
+            "paymentStatus": "UNPAID",
+            "balanceDue": Decimal("2230.50"),
+            "category": "Groceries",
+            "status": "CONFIRMED",
+            "documentType": "INVOICE",
+            "gstSlabs": [
+                {"rate": "5", "taxableValue": "1000.00", "cgst": "25.00", "sgst": "25.00"},
+                {"rate": "18", "taxableValue": "1000.00", "cgst": "90.00", "sgst": "90.00"},
+            ],
+            "lineItems": [
+                {"description": "Edible Oil", "hsn": "1514", "uqc": "LTR", "quantity": Decimal("10"), "price": Decimal("1000.00"), "gstRate": "5"},
+                {"description": "Detergent", "hsn": "3402", "uqc": "NOS", "quantity": Decimal("5"), "price": Decimal("1000.00"), "gstRate": "18"},
+            ],
+        },
+        # 2. Missing GSTIN & missing invoice number Purchase bill
+        {
+            "expenseId": "pur-2",
+            "receiptId": "rec-p2",
+            "vendorName": "Unregistered Trader",
+            "gstin": "",
+            "invoiceNumber": "",
+            "invoiceDate": "2026-12-05",
+            "currency": "INR",
+            "taxableValue": Decimal("500.00"),
+            "cgst": Decimal("0.00"),
+            "sgst": Decimal("0.00"),
+            "igst": Decimal("0.00"),
+            "tax": Decimal("0.00"),
+            "total": Decimal("500.00"),
+            "paymentStatus": "PAID",
+            "category": "Groceries",
+            "status": "CONFIRMED",
+            "documentType": "INVOICE",
+        },
+        # 3. Non-stock operating expense with RCM = Yes (Freight / GTA)
+        {
+            "expenseId": "non-1",
+            "receiptId": "rec-n1",
+            "vendorName": "Bharat Freight Logistics",
+            "gstin": "29ABCDE1234F1Z5",
+            "invoiceNumber": "BFL-55",
+            "invoiceDate": "2026-12-10",
+            "currency": "INR",
+            "taxableValue": Decimal("1000.00"),
+            "igst": Decimal("120.00"),
+            "tax": Decimal("120.00"),
+            "total": Decimal("1120.00"),
+            "paymentStatus": "PAID",
+            "category": "Transport",
+            "status": "CONFIRMED",
+            "documentType": "INVOICE",
+            "gstSlabs": [{"rate": "12", "taxableValue": "1000.00", "igst": "120.00"}],
+            "lineItems": [{"description": "Freight charges", "hsn": "9965", "uqc": "OTH", "quantity": Decimal("1"), "price": Decimal("1000.00"), "gstRate": "12"}],
+        },
+        # 4. Invalid GSTIN format non-stock expense (SaaS, non-RCM)
+        {
+            "expenseId": "non-2",
+            "receiptId": "rec-n2",
+            "vendorName": "Bad Gstin Vendor",
+            "gstin": "INVALIDGSTIN123",
+            "invoiceNumber": "INV-BAD",
+            "invoiceDate": "2026-12-12",
+            "currency": "INR",
+            "taxableValue": Decimal("100.00"),
+            "cgst": Decimal("9.00"),
+            "sgst": Decimal("9.00"),
+            "tax": Decimal("18.00"),
+            "total": Decimal("118.00"),
+            "paymentStatus": "PAID",
+            "category": "Office Supplies",
+            "status": "CONFIRMED",
+            "documentType": "INVOICE",
+        },
+    ]
+
+    ref_date = _date(2026, 12, 20)
+    readiness = compute_filing_readiness(items, reference_date=ref_date)
+    assert readiness["missingGstinCount"] == 1
+    assert readiness["invalidGstinCount"] == 1
+    assert readiness["missingInvoiceNumberCount"] == 1
+    assert readiness["creditBillsCount"] == 1
+    assert readiness["unpaidOver150DaysCount"] == 1
+    assert readiness["rcmCount"] == 1
+
+    xlsx = build_ca_filing_xlsx_bytes(
+        items,
+        from_date="2026-12-01",
+        to_date="2026-12-31",
+        status_filter="CONFIRMED",
+        setup_info={"shopName": "Vaibhav Kirana Stores", "gstin": "27AAGCV5291M1Z2"},
+        bill_file_names={
+            "pur-1": "2026-06-01_Krishna_Trading_Co_KTC_101_2230.50.jpg",
+            "pur-2": "2026-12-05_Unregistered_Trader_NoInv_500.00.jpg",
+            "non-1": "2026-12-10_Bharat_Freight_Logistics_BFL-55_1120.00.pdf",
+        },
+        reference_date=ref_date,
+    )
+
+    wb_f = load_workbook(io.BytesIO(xlsx), data_only=False)
+    wb_v = load_workbook(io.BytesIO(xlsx), data_only=True)
+
+    # 1. Exact 6 sheets & headers & frozen headers
+    assert tuple(wb_f.sheetnames) == CA_FILING_SHEETS
+    assert [c.value for c in wb_f["Purchase_Register_GSTR2B"][1]] == list(PURCHASE_REGISTER_HEADERS)
+    assert [c.value for c in wb_f["Expenses_NonStock"][1]] == list(EXPENSES_NONSTOCK_HEADERS)
+    assert [c.value for c in wb_f["Credit_Debit_Notes"][1]] == list(CREDIT_DEBIT_NOTES_HEADERS)
+    assert [c.value for c in wb_f["GSTR3B_Summary"][1]] == list(GSTR3B_HEADERS)
+    assert [c.value for c in wb_f["HSN_Summary"][1]] == list(HSN_SUMMARY_HEADERS)
+
+    for sh in ("Purchase_Register_GSTR2B", "Expenses_NonStock", "Credit_Debit_Notes", "GSTR3B_Summary", "HSN_Summary"):
+        assert wb_f[sh].freeze_panes == "A2"
+
+    # Empty Credit_Debit_Notes fallback message
+    assert wb_v["Credit_Debit_Notes"]["A2"].value == "No credit/debit notes for this period"
+
+    # 2. Purchase_Register_GSTR2B checks: multi-slab split, SUM() totals, DD-MM-YYYY date, INR #,##0.00 format, amber highlight, 180-day warning
+    ws_pur_f = wb_f["Purchase_Register_GSTR2B"]
+    ws_pur_v = wb_v["Purchase_Register_GSTR2B"]
+    # pur-1 split into 2 slabs + pur-2 (1 row) => data rows 2..4, Total row 5
+    assert ws_pur_f["B2"].number_format == "dd-mm-yyyy"
+    assert ws_pur_f["I2"].number_format == "#,##0.00"
+    assert str(ws_pur_f["I5"].value).startswith("=SUM(")
+    assert ws_pur_v["I5"].value == pytest.approx(2500.00, abs=0.01)  # 1000 + 1000 + 500
+    assert ws_pur_v["K5"].value == pytest.approx(115.00, abs=0.01)
+    assert ws_pur_v["L5"].value == pytest.approx(115.00, abs=0.01)
+    assert ws_pur_v["O5"].value == pytest.approx(0.50, abs=0.01)
+    assert ws_pur_v["P5"].value == pytest.approx(2730.50, abs=0.01)  # 2230.50 + 500.00
+    assert ws_pur_v["S5"].value == pytest.approx(2230.50, abs=0.01)  # balance due never double-counted
+    assert ws_pur_v["G2"].value == "27-Maharashtra"  # derived from 27AAKCK...
+    assert ws_pur_v["U2"].value >= 150
+    assert "180-day ITC reversal warning" in str(ws_pur_v["X2"].value)
+
+    # Row 4 (pur-2, missing GSTIN & invoice no) must be highlighted in amber and flagged
+    assert ws_pur_f["D4"].fill.start_color.rgb in ("00FEF3C7", "FFFEF3C7", "FEF3C7")
+    assert "Missing Supplier GSTIN" in str(ws_pur_v["X4"].value)
+    assert "Missing Invoice No" in str(ws_pur_v["X4"].value)
+
+    # 3. GSTR3B_Summary Table 3.1(d) RCM summed from Expenses_NonStock
+    ws_3b_f = wb_f["GSTR3B_Summary"]
+    ws_3b_v = wb_v["GSTR3B_Summary"]
+    assert "Table 3.1(d)" in str(ws_3b_v["A2"].value)
+    assert "SUMIFS(Expenses_NonStock!" in str(ws_3b_f["D2"].value)
+    assert ws_3b_v["C2"].value == pytest.approx(1000.00, abs=0.01)
+    assert ws_3b_v["D2"].value == pytest.approx(120.00, abs=0.01)
+
+    # 4. Summary rate-wise SUMIFS table & HSN_Summary totals
+    ws_sum_v = wb_v["Summary"]
+    assert ws_sum_v["B10"].value == 4  # Total Bills
+    assert ws_sum_v["B11"].value == pytest.approx(3600.00, abs=0.01)  # 2500 + 1000 + 100
+    assert ws_sum_v["B17"].value == pytest.approx(3968.50, abs=0.01)  # 2730.50 + 1120 + 118
+    assert ws_sum_v["E16"].value == pytest.approx(3600.00, abs=0.01)  # Rate-wise total taxable
+
+    ws_hsn_v = wb_v["HSN_Summary"]
+    # Total row on HSN_Summary reconciles taxable value (3600) and total tax (368.00)
+    tot_hsn_rows = [r for r in range(2, ws_hsn_v.max_row + 1) if ws_hsn_v.cell(row=r, column=1).value == "Total"]
+    assert len(tot_hsn_rows) == 1
+    assert ws_hsn_v.cell(row=tot_hsn_rows[0], column=6).value == pytest.approx(3600.00, abs=0.01)
+    assert ws_hsn_v.cell(row=tot_hsn_rows[0], column=11).value == pytest.approx(368.00, abs=0.01)
+
+
+@mock_aws
+def test_ca_pack_zip_bill_filenames_match_excel_columns() -> None:
+    """Verify ZIP filenames inside 02_Purchase_Bills/ & 03_Expense_Bills/ match Bill File Name column in Excel & CSV."""
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="ca-zip-bkt")
+    s3.put_object(Bucket="ca-zip-bkt", Key="uploads/u1/rec-1/bill.jpg", Body=b"JPG_PURCHASE", ContentType="image/jpeg")
+    s3.put_object(Bucket="ca-zip-bkt", Key="uploads/u1/rec-2/rent.pdf", Body=b"%PDF-1.4\nRENT", ContentType="application/pdf")
+
+    expenses = [
+        {
+            "expenseId": "e1",
+            "receiptId": "rec-1",
+            "vendorName": "Krishna Trading Co.",
+            "gstin": "27AAKCK4812P1Z5",
+            "invoiceNumber": "KTC/01",
+            "invoiceDate": "2026-12-05",
+            "taxableValue": Decimal("1000.00"),
+            "cgst": Decimal("90.00"),
+            "sgst": Decimal("90.00"),
+            "tax": Decimal("180.00"),
+            "total": Decimal("1180.00"),
+            "category": "Groceries",
+            "status": "CONFIRMED",
+        },
+        {
+            "expenseId": "e2",
+            "receiptId": "rec-2",
+            "vendorName": "Shop Landlord",
+            "gstin": "",
+            "invoiceNumber": "RENT-DEC",
+            "invoiceDate": "2026-12-06",
+            "taxableValue": Decimal("15000.00"),
+            "total": Decimal("15000.00"),
+            "category": "Rent",
+            "status": "CONFIRMED",
+        },
+    ]
+    receipts = {
+        "rec-1": {"receiptId": "rec-1", "s3Key": "uploads/u1/rec-1/bill.jpg", "contentType": "image/jpeg"},
+        "rec-2": {"receiptId": "rec-2", "s3Key": "uploads/u1/rec-2/rent.pdf", "contentType": "application/pdf"},
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        zpath = os.path.join(td, "CA_Pack_2026-12.zip")
+        build_accountant_pack_zip_to_path(
+            output_zip_path=zpath,
+            user_id="u1",
+            expenses=expenses,
+            receipts_by_id=receipts,
+            bucket="ca-zip-bkt",
+            s3_client=s3,
+            from_date="2026-12-01",
+            to_date="2026-12-31",
+            status_filter="CONFIRMED",
+            include_images=True,
+        )
+        with zipfile.ZipFile(zpath, "r") as zf:
+            names = set(zf.namelist())
+            xlsx_bytes = zf.read("01_CA_Workbook/CA_Pack_2026-12.xlsx")
+            wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+
+            pur_file = wb["Purchase_Register_GSTR2B"]["W2"].value
+            non_file = wb["Expenses_NonStock"]["Y2"].value
+            assert pur_file and f"02_Purchase_Bills/{pur_file}" in names
+            assert non_file and f"03_Expense_Bills/{non_file}" in names
+
+            # Check CSV tally import contains exact same Bill File Name
+            csv_rows = list(csv.reader(io.StringIO(zf.read("04_CSV_Tally_Import/Purchase_Register_GSTR2B.csv").decode("utf-8-sig"))))
+            csv_bill_files = {r[22] for r in csv_rows[1:]}
+            assert pur_file in csv_bill_files
+            assert non_file in csv_bill_files

@@ -721,6 +721,11 @@ def get_cognito_user_pool_id() -> str:
     return os.environ.get("COGNITO_USER_POOL_ID", "").strip()
 
 
+from decimal import Decimal
+
+AUTOPILOT_MAX_LIMIT_INR = Decimal("5000000.00")
+
+
 def get_account_deletion_wait_seconds() -> int:
     raw = os.environ.get(
         "ACCOUNT_DELETION_WAIT_SECONDS",

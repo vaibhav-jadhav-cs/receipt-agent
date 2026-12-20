@@ -46,6 +46,9 @@ class ReceiptRecord:
     file_name: str | None = None
     uploaded_at: str | None = None
     content_hash: str | None = None
+    source: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_message_id: str | None = None
 
     def to_dynamodb_item(self) -> dict[str, Any]:
         """Serialize into a DynamoDB item dict, omitting None fields."""
@@ -65,6 +68,12 @@ class ReceiptRecord:
             item["uploadedAt"] = self.uploaded_at
         if self.content_hash:
             item["contentHash"] = self.content_hash
+        if self.source:
+            item["source"] = self.source
+        if self.telegram_chat_id:
+            item["telegramChatId"] = self.telegram_chat_id
+        if self.telegram_message_id:
+            item["telegramMessageId"] = self.telegram_message_id
         return item
 
 

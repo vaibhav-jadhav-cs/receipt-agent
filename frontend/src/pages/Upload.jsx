@@ -399,7 +399,7 @@ export default function Upload({ onUploadComplete, onOpenReceipt, onOpenExpense 
                         aria-label={`Rotate ${item.fileName} 90 degrees left`}
                         onClick={() => manager.rotateItem(item.id, -90)}
                       >
-                        &curvearrowleft; 90&deg;
+                        {"↺"} 90&deg;
                       </button>
                       <button
                         type="button"
@@ -407,7 +407,7 @@ export default function Upload({ onUploadComplete, onOpenReceipt, onOpenExpense 
                         aria-label={`Rotate ${item.fileName} 90 degrees right`}
                         onClick={() => manager.rotateItem(item.id, 90)}
                       >
-                        &curvearrowright; 90&deg;
+                        {"↻"} 90&deg;
                       </button>
                     </>
                   )}

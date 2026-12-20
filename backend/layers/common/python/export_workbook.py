@@ -188,7 +188,9 @@ def build_export_preview(
     excluded_needs_review_count: int,
     excluded_not_confirmed_count: int,
 ) -> dict[str, Any]:
-    """Compute preview totals per currency and missing GST breakup count in Decimal."""
+    """Compute preview totals per currency, missing GST breakup count, and CA Filing Readiness counts."""
+    from ca_filing_workbook import compute_filing_readiness
+
     cur_counts: dict[str, int] = defaultdict(int)
     cur_spend: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
     cur_tax: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
@@ -238,6 +240,7 @@ def build_export_preview(
         "missingTaxBreakupCount": missing_breakup_count,
         "excludedNeedsReviewCount": excluded_needs_review_count,
         "excludedNotConfirmedCount": excluded_not_confirmed_count,
+        "filingReadiness": compute_filing_readiness(items),
         "disclaimer": EXPORT_DISCLAIMER,
     }
 
@@ -403,8 +406,29 @@ def build_xlsx_bytes(
     from_date: str,
     to_date: str,
     status_filter: str,
+    setup_info: dict[str, Any] | None = None,
+    bill_archive_paths: dict[str, str] | None = None,
 ) -> bytes:
-    """Build the 6-sheet accounting Excel workbook (.xlsx) using openpyxl."""
+    """Build the 11-sheet XlsxWriter Accountant Pack workbook with cached formula values."""
+    from ca_workbook import build_ca_xlsx_bytes
+
+    return build_ca_xlsx_bytes(
+        items,
+        from_date=from_date,
+        to_date=to_date,
+        status_filter=status_filter,
+        setup_info=setup_info,
+        bill_archive_paths=bill_archive_paths,
+    )
+
+
+def _legacy_build_xlsx_bytes_unused(
+    items: list[dict[str, Any]],
+    *,
+    from_date: str,
+    to_date: str,
+    status_filter: str,
+) -> bytes:
     _ensure_openpyxl()
     ordered = sorted(items, key=_expense_sort_key)
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)

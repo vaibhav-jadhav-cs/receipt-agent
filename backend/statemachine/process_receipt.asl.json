@@ -659,6 +659,52 @@
           "Next": "MarkFailed"
         }
       ],
+      "Next": "NotifyTelegram"
+    },
+    "NotifyTelegram": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${TelegramNotifyFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "status": "PROCESSED"
+        }
+      },
+      "ResultPath": "$.telegramNotifyResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.telegramNotifyError",
+          "Next": "NotifyTelegramFallback"
+        }
+      ],
+      "Next": "Succeed"
+    },
+    "NotifyTelegramFallback": {
+      "Type": "Pass",
+      "Comment": "Telegram notification errors never fail receipt processing.",
+      "Result": {
+        "skipped": true
+      },
+      "ResultPath": "$.telegramNotifyResult",
       "Next": "Succeed"
     },
     "Succeed": {
@@ -688,6 +734,29 @@
           "MaxAttempts": 2,
           "BackoffRate": 2.0,
           "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "NotifyTelegramFailed"
+    },
+    "NotifyTelegramFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${TelegramNotifyFunctionArn}",
+        "Payload": {
+          "userId.$": "$.userId",
+          "receiptId.$": "$.receiptId",
+          "status": "FAILED"
+        }
+      },
+      "ResultPath": "$.telegramNotifyResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.telegramNotifyError",
+          "Next": "Fail"
         }
       ],
       "Next": "Fail"

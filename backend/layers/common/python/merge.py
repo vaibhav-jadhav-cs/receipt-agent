@@ -15,6 +15,7 @@ _SCALAR_FIELDS: tuple[str, ...] = (
     "currency",
     "subtotal",
     "tax",
+    "roundOff",
     "total",
     "taxableValue",
     "cgst",
@@ -25,7 +26,7 @@ _SCALAR_FIELDS: tuple[str, ...] = (
 )
 
 _DISAGREE_CHECK_FIELDS = frozenset({"total", "invoiceDate"})
-_MONEY_FIELDS = frozenset({"subtotal", "tax", "total", "taxableValue", "cgst", "sgst", "igst", "cess"})
+_MONEY_FIELDS = frozenset({"subtotal", "tax", "roundOff", "total", "taxableValue", "cgst", "sgst", "igst", "cess"})
 _TAX_BREAKUP_RATE_KEYS = ("cgst", "sgst", "igst", "cess")
 
 
@@ -98,6 +99,7 @@ def merge_extractions(
         merged["rates"] = {
             k: (textract_ext.get("rates") or {}).get(k) for k in _TAX_BREAKUP_RATE_KEYS
         }
+        merged["taxSlabs"] = textract_ext.get("taxSlabs") or []
         merged["taxBreakupSource"] = textract_ext.get("taxBreakupSource") or "NONE"
         merged["taxableValueDerived"] = bool(textract_ext.get("taxableValueDerived", False))
         merged["fieldConfidence"] = merged_conf
@@ -176,7 +178,58 @@ def merge_extractions(
     merged["rates"] = {
         k: (textract_ext.get("rates") or {}).get(k) for k in _TAX_BREAKUP_RATE_KEYS
     }
-    merged["taxBreakupSource"] = textract_ext.get("taxBreakupSource") or "NONE"
+    t_slabs = textract_ext.get("taxSlabs") or []
+    b_slabs = bedrock_ext.get("taxSlabs") or []
+
+    def _slab_sum(slabs: list[dict[str, Any]]) -> Decimal:
+        total_s = Decimal("0")
+        for s in slabs:
+            if not isinstance(s, dict):
+                continue
+            for ck in _TAX_BREAKUP_RATE_KEYS:
+                val = s.get(ck)
+                if val is not None:
+                    try:
+                        total_s += Decimal(str(val))
+                    except InvalidOperation:
+                        pass
+        return total_s
+
+    use_bedrock_slabs = False
+    if b_slabs:
+        if not t_slabs:
+            use_bedrock_slabs = True
+        else:
+            stated_tax = merged.get("tax")
+            if stated_tax is not None:
+                try:
+                    t_diff = abs(_slab_sum(t_slabs) - Decimal(str(stated_tax)))
+                    b_diff = abs(_slab_sum(b_slabs) - Decimal(str(stated_tax)))
+                    if b_diff < t_diff and b_diff <= Decimal("1.00"):
+                        use_bedrock_slabs = True
+                except InvalidOperation:
+                    pass
+            elif len(b_slabs) > len(t_slabs):
+                use_bedrock_slabs = True
+
+    if use_bedrock_slabs:
+        merged["taxSlabs"] = b_slabs
+        for ck in _TAX_BREAKUP_RATE_KEYS:
+            comp_vals = []
+            for s in b_slabs:
+                if isinstance(s, dict) and s.get(ck) is not None:
+                    try:
+                        comp_vals.append(Decimal(str(s[ck])))
+                    except InvalidOperation:
+                        pass
+            merged[ck] = sum(comp_vals).quantize(Decimal("0.01")) if comp_vals else None
+            field_source[ck] = "bedrock_vision"
+        merged["taxBreakupSource"] = "VISION"
+        used_bedrock = True
+    else:
+        merged["taxSlabs"] = t_slabs
+        merged["taxBreakupSource"] = textract_ext.get("taxBreakupSource") or "NONE"
+
     merged["taxableValueDerived"] = bool(textract_ext.get("taxableValueDerived", False))
     merged["fieldConfidence"] = merged_conf
     merged["fieldGeometry"] = textract_ext.get("fieldGeometry") or {}

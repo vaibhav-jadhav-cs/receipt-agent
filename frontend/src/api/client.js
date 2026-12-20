@@ -490,6 +490,172 @@ export async function refreshSubscriptions() {
   return apiFetch("/subscriptions/refresh", { method: "POST" });
 }
 
+export async function getTelegramStatus() {
+  return apiFetch("/me/telegram", { method: "GET" });
+}
+
+export async function createTelegramLinkCode() {
+  return apiFetch("/me/telegram/link-code", { method: "POST" });
+}
+
+export async function disconnectTelegram() {
+  return apiFetch("/me/telegram", { method: "DELETE" });
+}
+
+export async function getGuidance() {
+  return apiFetch("/analytics/guidance", { method: "GET" });
+}
+
+export async function snoozeGuidance(category, action = "snooze") {
+  return apiFetch("/analytics/guidance/snooze", {
+    method: "POST",
+    body: JSON.stringify({ category, action }),
+  });
+}
+
+export async function listBatches() {
+  return apiFetch("/batches", { method: "GET" });
+}
+
+export async function createBatch(title = "") {
+  return apiFetch("/batches", {
+    method: "POST",
+    body: JSON.stringify({ title }),
+  });
+}
+
+export async function getBatchDetail(batchId) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}`, { method: "GET" });
+}
+
+export async function addBatchItems(batchId, receiptIds) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}/items`, {
+    method: "POST",
+    body: JSON.stringify({ receiptIds }),
+  });
+}
+
+export async function closeBatch(batchId) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}/close`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function createBatchGstPack(batchId) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}/outputs/gst-pack`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function createBatchReimbursement(batchId, payload = {}) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}/outputs/reimbursement`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function parseBatchSplit(batchId, text) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}/split/parse`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
+}
+
+export async function saveBatchSplit(batchId, payload) {
+  return apiFetch(`/batches/${encodeURIComponent(batchId)}/split`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getAutopilotSettings() {
+  return apiFetch("/autopilot/settings", { method: "GET" });
+}
+
+export async function updateAutopilotSettings(payload) {
+  return apiFetch("/autopilot/settings", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function optInAutopilot(enable = true, accountType = "PERSONAL") {
+  return apiFetch("/autopilot/opt-in", {
+    method: "POST",
+    body: JSON.stringify({ enable, accountType }),
+  });
+}
+
+export async function getAutopilotActivity() {
+  return apiFetch("/autopilot/activity", { method: "GET" });
+}
+
+export async function undoAutopilotAction(auditId) {
+  return apiFetch(`/autopilot/undo/${encodeURIComponent(auditId)}`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function getAutopilotAttention() {
+  return apiFetch("/autopilot/attention", { method: "GET" });
+}
+
+export async function bulkAutopilotAttention(expenseIds, action = "confirm") {
+  return apiFetch("/autopilot/attention/bulk", {
+    method: "POST",
+    body: JSON.stringify({ expenseIds, action }),
+  });
+}
+
+export async function reEvaluateAutopilot(dryRun = true) {
+  return apiFetch("/autopilot/re-evaluate", {
+    method: "POST",
+    body: JSON.stringify({ dryRun }),
+  });
+}
+
+export async function verifyExpenseGstin(expenseId) {
+  return apiFetch(`/autopilot/verify-gstin/${encodeURIComponent(expenseId)}`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function reCheckExpense(expenseId) {
+  return apiFetch(`/autopilot/re-check/${encodeURIComponent(expenseId)}`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function getMySetup() {
+  return apiFetch("/me/setup", { method: "GET" });
+}
+
+export async function updateMySetup(payload) {
+  return apiFetch("/me/setup", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function switchAccountType(targetAccountType, confirm = false) {
+  return apiFetch("/me/setup/switch-account-type", {
+    method: "POST",
+    body: JSON.stringify({ targetAccountType, confirm }),
+  });
+}
+
+export async function dismissSetupCard() {
+  return apiFetch("/me/setup/dismiss", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
 export function uploadFileToS3(uploadUrl, file, onProgress, { signal, contentType } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {

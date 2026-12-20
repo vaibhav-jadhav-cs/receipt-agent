@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   confirmExpense,
   createWarrantyItem,
+  getAutopilotSettings,
   getCategories,
   getExpenseDetail,
   linkCreditNote,
@@ -10,6 +11,8 @@ import {
   recategorizeExpenses,
   unlinkCreditNote,
   updateExpense,
+  verifyExpenseGstin,
+  reCheckExpense,
 } from "../api/client";
 import CategoryBadge from "../components/CategoryBadge";
 import RecategorizeDialog from "../components/RecategorizeDialog";
@@ -81,6 +84,7 @@ export default function ExpenseReview({
   const [refundBusy, setRefundBusy] = useState(false);
   const [manualLinkId, setManualLinkId] = useState("");
   const [error, setError] = useState("");
+  const [autopilotLimits, setAutopilotLimits] = useState(null);
   const [conflictMsg, setConflictMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
   const [clientErrors, setClientErrors] = useState({});
@@ -90,15 +94,17 @@ export default function ExpenseReview({
     setError("");
     setClientErrors({});
     try {
-      const [data, catRes, wRes] = await Promise.all([
+      const [data, catRes, wRes, apRes] = await Promise.all([
         getExpenseDetail(expenseId),
         getCategories(),
         listWarrantyItems({ expenseId }).catch(() => ({ items: [] })),
+        getAutopilotSettings().catch(() => null),
       ]);
       setDetail(data);
       setCategories(catRes.categories || []);
       setForm(toFormState(data.expense));
       setWarrantyItems(wRes.items || []);
+      if (apRes?.settings) setAutopilotLimits(apRes.settings);
     } catch (err) {
       setError(err.message || "Failed to load expense.");
     } finally {
@@ -281,7 +287,7 @@ export default function ExpenseReview({
     }
   }
 
-  async function handleConfirm() {
+  async function handleConfirm(advanceNext = false) {
     setError("");
     setConflictMsg("");
     setSuccessMsg("");
@@ -296,6 +302,9 @@ export default function ExpenseReview({
       setSuccessMsg("Expense confirmed.");
       if (typeof onRefreshCounts === "function") {
         onRefreshCounts();
+      }
+      if (advanceNext && nextExpenseId && typeof onSelectExpense === "function") {
+        onSelectExpense(nextExpenseId);
       }
     } catch (err) {
       if (err.status === 409) {
@@ -464,6 +473,84 @@ export default function ExpenseReview({
             )}
 
             <div style={{ marginTop: "1.25rem" }}>
+              {expense?.gstinWarning && !expense?.gstinVerified && (
+                <div className="alert alert-warning" style={{ marginBottom: "0.75rem", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+                  <span>
+                    <strong>GSTIN warning:</strong> {expense.gstinWarning} ({expense.gstin})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      await verifyExpenseGstin(expense.expenseId);
+                      await loadExpense();
+                    }}
+                  >
+                    Mark as verified
+                  </button>
+                </div>
+              )}
+              {expense?.taxBreakupWarning && !expense?.taxVerified && (
+                <div className="alert alert-warning" style={{ marginBottom: "0.75rem", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+                  <span>
+                    <strong>Tax breakup notice:</strong> {expense.taxBreakupWarning}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={async () => {
+                      await verifyExpenseGstin(expense.expenseId);
+                      await loadExpense();
+                    }}
+                  >
+                    Mark as verified
+                  </button>
+                </div>
+              )}
+              {expense?.status === "NEEDS_REVIEW" && (expense?.autopilotReason || expense?.autopilotReasons?.length > 0 || expense?.needsReview) && (
+                <div className="alert alert-warning" style={{ marginBottom: "0.75rem" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.75rem", flexWrap: "wrap" }}>
+                    <div>
+                      <strong>Held back because:</strong>
+                      {Array.isArray(expense?.autopilotReasons) && expense.autopilotReasons.length > 0 ? (
+                        <ul style={{ margin: "0.35rem 0 0.25rem 1.25rem", padding: 0 }}>
+                          {expense.autopilotReasons.map((r, idx) => (
+                            <li key={`${r.code || "reason"}-${idx}`}>
+                              {r.humanSentence || r.code}{" "}
+                              {r.code ? <code style={{ fontSize: "0.78rem" }}>({r.code})</code> : null}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <> {expense.autopilotReason || "Flagged for manual review."}</>
+                      )}
+                      <div style={{ fontSize: "0.85rem", marginTop: "0.2rem" }}>
+                        Confirm once and Autopilot will remember this supplier.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        await reCheckExpense(expense.expenseId);
+                        await loadExpense();
+                      }}
+                    >
+                      Re-check this bill
+                    </button>
+                  </div>
+                  {Array.isArray(expense?.autopilotDecision?.failingCodes) && expense.autopilotDecision.failingCodes.length > 0 && (
+                    <div style={{ fontSize: "0.82rem", marginTop: "0.2rem" }}>
+                      Failing checks: <code>{expense.autopilotDecision.failingCodes.join(", ")}</code>
+                    </div>
+                  )}
+                  {autopilotLimits && (
+                    <div style={{ fontSize: "0.85rem", marginTop: "0.25rem" }}>
+                      Active limits ({autopilotLimits.accountType || "PERSONAL"}): safety ₹{Number(autopilotLimits.safetyLimitInr || 10000).toLocaleString("en-IN")}, new supplier ₹{Number(autopilotLimits.firstTimeVendorLimitInr || 3000).toLocaleString("en-IN")}.
+                    </div>
+                  )}
+                </div>
+              )}
               <h3>Validation Issues</h3>
               {(expense.issues || []).length === 0 ? (
                 <div className="alert alert-success">No validation issues remaining.</div>
@@ -943,10 +1030,20 @@ export default function ExpenseReview({
                   type="button"
                   className="btn btn-primary"
                   disabled={saving || confirming || (hasErrors && !forceConfirm)}
-                  onClick={handleConfirm}
+                  onClick={() => handleConfirm(false)}
                 >
                   {confirming ? "Confirming..." : "Confirm"}
                 </button>
+                {nextExpenseId && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={saving || confirming || (hasErrors && !forceConfirm)}
+                    onClick={() => handleConfirm(true)}
+                  >
+                    Confirm and next &rarr;
+                  </button>
+                )}
                 {nextExpenseId && (
                   <button
                     type="button"

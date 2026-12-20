@@ -26,6 +26,7 @@ from config import (
     get_receipts_bucket,
     get_receipts_table_name,
 )
+from ca_filing_workbook import ca_period_tag
 from db import (
     batch_get_expenses,
     batch_get_receipts,
@@ -35,6 +36,7 @@ from db import (
     delete_user_table_items_batched,
     export_user_table_items,
     fail_export_job,
+    get_dynamodb_resource,
     get_export_job,
     query_expenses_by_date_range,
     update_export_job_progress,
@@ -77,21 +79,56 @@ def _process_accountant_pack_job(user_id: str, job_id: str, job: dict[str, Any])
         step="Loading matching expenses",
         now_iso=utc_now_iso(),
     )
-    index_rows = query_expenses_by_date_range(expenses_table, user_id, from_date, to_date, raw=True)
-    matched_rows, _, _ = filter_for_export_status(index_rows, status_filter)
-    if len(matched_rows) > max_receipts:
-        raise ValueError("EXPORT_LIMIT_EXCEEDED")
+    batch_id = str(params.get("batchId") or "").strip()
+    if batch_id:
+        batch_items_tbl = os.environ.get("BATCH_ITEMS_TABLE", "").strip()
+        if not batch_items_tbl:
+            raise ValueError("BATCH_ITEMS_TABLE_NOT_CONFIGURED")
+        from boto3.dynamodb.conditions import Key as _DdbKey
+        from db import get_dynamodb_resource as _get_ddb
+        b_items = _get_ddb().Table(batch_items_tbl).query(
+            KeyConditionExpression=_DdbKey("userId").eq(user_id) & _DdbKey("itemSk").begins_with(f"{batch_id}#")
+        ).get("Items") or []
+        receipt_ids = [str(it["receiptId"]) for it in b_items if it.get("receiptId")]
+        receipts_by_id = batch_get_receipts(receipts_table, user_id, receipt_ids) if receipt_ids else {}
+        expense_ids = list(
+            {
+                str(r.get("expenseId") or rid)
+                for rid, r in receipts_by_id.items()
+            }
+        )
+        expenses = batch_get_expenses(expenses_table, user_id, expense_ids, raw=True) if expense_ids else []
+        dates = sorted(str(e.get("invoiceDate") or "")[:10] for e in expenses if e.get("invoiceDate"))
+        from_date = dates[0] if dates else "batch"
+        to_date = dates[-1] if dates else batch_id[:8]
+    else:
+        index_rows = query_expenses_by_date_range(expenses_table, user_id, from_date, to_date, raw=True)
+        matched_rows, _, _ = filter_for_export_status(index_rows, status_filter)
+        if len(matched_rows) > max_receipts:
+            raise ValueError("EXPORT_LIMIT_EXCEEDED")
 
-    expense_ids = [str(r["expenseId"]) for r in matched_rows if r.get("expenseId")]
-    expenses = batch_get_expenses(expenses_table, user_id, expense_ids, raw=True)
-    receipt_ids = list({str(e.get("receiptId")) for e in expenses if e.get("receiptId")})
-    receipts_by_id = batch_get_receipts(receipts_table, user_id, receipt_ids) if receipt_ids else {}
+        expense_ids = [str(r["expenseId"]) for r in matched_rows if r.get("expenseId")]
+        expenses = batch_get_expenses(expenses_table, user_id, expense_ids, raw=True)
+        receipt_ids = list({str(e.get("receiptId")) for e in expenses if e.get("receiptId")})
+        receipts_by_id = batch_get_receipts(receipts_table, user_id, receipt_ids) if receipt_ids else {}
 
     s3_client = _get_s3_client()
-    safe_from = "".join(c for c in from_date if c.isalnum() or c in "-_") or "from"
-    safe_to = "".join(c for c in to_date if c.isalnum() or c in "-_") or "to"
-    file_name = f"accountant_pack_{safe_from}_{safe_to}.zip"
+    p_tag = ca_period_tag(from_date, to_date)
+    safe_tag = "".join(c for c in p_tag if c.isalnum() or c in "-_") or "period"
+    file_name = f"CA_Pack_batch_{batch_id[:8]}.zip" if batch_id else f"CA_Pack_{safe_tag}.zip"
     result_key = f"{EXPORTS_PREFIX}/{user_id}/{JOB_EXPORTS_SUBPREFIX}/{job_id}/{file_name}"
+
+    setup_info: dict[str, Any] = {}
+    prefs_tbl = os.environ.get("USER_PREFS_TABLE", "").strip()
+    if prefs_tbl:
+        try:
+            pref_item = get_dynamodb_resource().Table(prefs_tbl).get_item(Key={"userId": user_id}).get("Item") or {}
+            setup_info = {
+                "shopName": pref_item.get("shopName") or pref_item.get("businessName") or "",
+                "gstin": pref_item.get("gstin") or "",
+            }
+        except Exception:
+            setup_info = {}
 
     def _progress_cb(pct: int, step_text: str) -> None:
         update_export_job_progress(
@@ -118,6 +155,7 @@ def _process_accountant_pack_job(user_id: str, job_id: str, job: dict[str, Any])
             include_images=include_images,
             max_zip_mb=max_zip_mb,
             progress_cb=_progress_cb,
+            setup_info=setup_info,
         )
 
         update_export_job_progress(

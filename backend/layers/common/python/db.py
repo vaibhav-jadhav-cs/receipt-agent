@@ -380,9 +380,13 @@ def query_expenses_by_vendor_key(
         return items
     except ClientError as exc:
         err = exc.response.get("Error", {})
-        if err.get("Code") == "ValidationException" and "backfilling" in str(err.get("Message", "")).lower():
+        err_code = str(err.get("Code") or "")
+        err_msg = str(err.get("Message") or "").lower()
+        if err_code in ("ValidationException", "ResourceNotFoundException") and (
+            "backfilling" in err_msg or "index" in err_msg or "byvendorkey" in err_msg
+        ):
             logger.warning(
-                "ByVendorKey GSI is backfilling; falling back to primary table query",
+                "ByVendorKey GSI unavailable or backfilling; falling back to primary table query",
                 extra={"userId": user_id},
             )
             items = []

@@ -315,7 +315,7 @@ def test_csv_and_xlsx_never_emit_formula_from_untrusted_text(prefix: str, tail: 
 
     xlsx_bytes = build_xlsx_bytes(items, from_date="2026-04-01", to_date="2026-04-30", status_filter="ALL")
     wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
-    ws_exp = wb["Expenses"]
-    # Vendor cell in row 2 must be string data_type ('s'), never formula ('f')
-    vendor_cell = ws_exp.cell(row=2, column=2)
+    ws_gst = wb["GST Register"]
+    # Supplier cell in row 2 (col 4) must be string data_type ('s'), never formula ('f')
+    vendor_cell = ws_gst.cell(row=2, column=4)
     assert vendor_cell.data_type == "s"

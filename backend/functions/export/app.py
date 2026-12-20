@@ -24,6 +24,7 @@ from config import (  # noqa: E402
     get_expenses_table_name,
     get_receipts_bucket,
 )
+from ca_filing_workbook import build_ca_filing_xlsx_bytes  # noqa: E402
 from db import batch_get_expenses, query_expenses_by_date_range  # noqa: E402
 from exports_builder import (  # noqa: E402
     build_csv_bytes,
@@ -192,7 +193,7 @@ def _handle_export(
         content_bytes = build_csv_bytes(items)
         content_type = "text/csv; charset=utf-8"
     else:
-        content_bytes = build_xlsx_bytes(
+        content_bytes = build_ca_filing_xlsx_bytes(
             items,
             from_date=from_date,
             to_date=to_date,

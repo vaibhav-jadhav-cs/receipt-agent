@@ -8,7 +8,8 @@ function ConfidenceBadge({ score }) {
   if (typeof score !== "number") {
     return <span className="conf-badge conf-none">N/A</span>;
   }
-  const rounded = Math.round(score);
+  const normalized = score > 0 && score <= 1 ? score * 100 : score;
+  const rounded = Math.round(normalized);
   const tier = rounded >= 90 ? "high" : rounded >= 70 ? "medium" : "low";
   return <span className={`conf-badge conf-${tier}`}>{rounded}%</span>;
 }

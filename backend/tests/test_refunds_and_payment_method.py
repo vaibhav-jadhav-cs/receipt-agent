@@ -344,15 +344,11 @@ def test_net_spend_analytics_budgets_exports_and_gst_reconcile() -> None:
     )
     assert preview["currencies"][0]["totalSpend"] == inr["netSpend"]
 
-    wb = load_workbook(io.BytesIO(build_xlsx_bytes(items, from_date="2026-04-01", to_date="2026-04-30", status_filter="CONFIRMED")), data_only=False)
-    ws_exp = wb["Expenses"]
-    assert ws_exp.cell(row=1, column=17).value == "Document type"
-    assert ws_exp.cell(row=1, column=18).value == "Payment method"
-    assert ws_exp.cell(row=1, column=19).value == "Refund status"
-    ws_gst = wb["GST register"]
-    # Credit note row (date 2026-04-12 sorted last -> row 4) has negative total -300.00 and CREDIT_NOTE flag
-    assert ws_gst.cell(row=4, column=10).value == Decimal("-300.00")
-    assert "CREDIT_NOTE" in str(ws_gst.cell(row=4, column=12).value)
+    wb = load_workbook(io.BytesIO(build_xlsx_bytes(items, from_date="2026-04-01", to_date="2026-04-30", status_filter="CONFIRMED")), data_only=True)
+    ws_gst = wb["GST Register"]
+    # Credit note row (date 2026-04-12 sorted last -> row 4) has negative total -300.00 and documentType credit note
+    assert ws_gst.cell(row=4, column=17).value == pytest.approx(-300.00, abs=0.01)
+    assert ws_gst.cell(row=4, column=8).value == "credit note"
 
     csv_rows = list(csv.reader(io.StringIO(build_csv_bytes(items).decode("utf-8-sig"))))
     assert "Document type" in csv_rows[0]

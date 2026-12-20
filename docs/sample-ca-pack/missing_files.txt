@@ -1,0 +1,5 @@
+The following receipt originals could not be archived into this pack:
+expenseId | receiptId | expectedKey | reason
+e2 | r2 | MISSING_KEY | ORIGINAL_KEY_UNAVAILABLE
+e3 | r3 | MISSING_KEY | ORIGINAL_KEY_UNAVAILABLE
+e4 | r4 | MISSING_KEY | ORIGINAL_KEY_UNAVAILABLE

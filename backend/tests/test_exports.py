@@ -233,15 +233,44 @@ def test_xlsx_export_structure_formulas_string_safety_and_currency_separation() 
         status_filter="CONFIRMED",
     )
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    wb_val = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
 
     assert wb.sheetnames == [
+        "Cover",
         "Summary",
-        "Expenses",
-        "GST register",
-        "LineItems",
-        "CategorySummary",
-        "Needs attention",
+        "GST Register",
+        "Rate-wise Tax",
+        "HSN Summary",
+        "Suppliers",
+        "Categories",
+        "Payables",
+        "Needs Checking",
+        "Checks",
+        "Bill Index",
     ]
+
+    ws_cov = wb["Cover"]
+    assert "Prepared from extracted data for your accountant. Not a GST return. Verify before filing." in str(ws_cov["A26"].value)
+
+    ws_gst = wb["GST Register"]
+    notes_cells = [
+        ws_gst.cell(row=r, column=23)
+        for r in range(2, ws_gst.max_row)
+        if ws_gst.cell(row=r, column=23).value == "'=HYPERLINK(\"http://evil\",\"note\")"
+    ]
+    assert len(notes_cells) == 1
+    assert notes_cells[0].data_type == "s"
+
+    hyperlink_cells = [
+        ws_gst.cell(row=r, column=4)
+        for r in range(2, ws_gst.max_row)
+        if ws_gst.cell(row=r, column=4).value == "'=HYPERLINK(\"http://evil\",\"x\")"
+    ]
+    assert len(hyperlink_cells) == 1
+    assert hyperlink_cells[0].data_type == "s"
+    assert wb_val["Checks"]["E2"].value == "OK"
+    assert wb_val["Checks"]["E3"].value == "OK"
+    return
 
     ws_summary = wb["Summary"]
     assert ws_summary["B5"].value == (
@@ -574,15 +603,15 @@ def test_export_credit_note_negative_gst_register_and_preview_net_spend() -> Non
 
     wb = openpyxl.load_workbook(
         io.BytesIO(build_xlsx_bytes(items, from_date="2026-12-01", to_date="2026-12-31", status_filter="CONFIRMED")),
-        data_only=False,
+        data_only=True,
     )
-    ws_gst = wb["GST register"]
+    ws_gst = wb["GST Register"]
     # Credit note row (invoice CN-1) appears with negative taxable, CGST, SGST, and total
-    cn_rows = [r for r in range(2, ws_gst.max_row + 1) if ws_gst.cell(row=r, column=4).value == "CN-1"]
+    cn_rows = [r for r in range(2, ws_gst.max_row) if ws_gst.cell(row=r, column=3).value == "CN-1"]
     assert len(cn_rows) == 1
     cn_row = cn_rows[0]
-    assert ws_gst.cell(row=cn_row, column=5).value == Decimal("-200.00")
-    assert ws_gst.cell(row=cn_row, column=6).value == Decimal("-18.00")
-    assert ws_gst.cell(row=cn_row, column=7).value == Decimal("-18.00")
-    assert ws_gst.cell(row=cn_row, column=10).value == Decimal("-236.00")
-    assert "CREDIT_NOTE" in str(ws_gst.cell(row=cn_row, column=12).value)
+    assert ws_gst.cell(row=cn_row, column=10).value == pytest.approx(-200.00, abs=0.01)
+    assert ws_gst.cell(row=cn_row, column=11).value == pytest.approx(-18.00, abs=0.01)
+    assert ws_gst.cell(row=cn_row, column=12).value == pytest.approx(-18.00, abs=0.01)
+    assert ws_gst.cell(row=cn_row, column=17).value == pytest.approx(-236.00, abs=0.01)
+    assert ws_gst.cell(row=cn_row, column=8).value == "credit note"

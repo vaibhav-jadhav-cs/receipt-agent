@@ -410,6 +410,69 @@ def _extract_line_items(doc: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
+_PROMPT_INJECTION_LINE_RE = re.compile(
+    r"(?i)\b(ignore\s+(?:all\s+)?previous|system\s+prompt|disregard|you\s+are\s+now|override\s+instructions)\b"
+)
+_AMBIGUOUS_COMBINED_TAX_RE = re.compile(
+    r"(?i)\b(?:cgst|sgst|ugst|utgst|igst|cess)\b\s*[+&/]\s*\b(?:cgst|sgst|ugst|utgst|igst|cess)\b"
+)
+_MULTI_TAX_COMPONENT_RE = re.compile(
+    r"(?i)\b(cgst|sgst|ugst|utgst|igst|cess)\b(?:\s*(?:@|on)?\s*(\d{1,2}(?:\.\d{1,2})?)\s*%)?"
+    r"(?!\s*@\s*\d)(?:[:=\-\s|]+)(?:rs\.?|inr|₹)?\s*(\d[\d,]*(?:\.\d{1,2})?)(?:\s*/-)?(?!\s*%)"
+)
+_TABLE_SLAB_ROW_RE = re.compile(
+    r"^\s*(\d{1,2}(?:\.\d{1,2})?)\s*%\s+(?:rs\.?|inr|₹)?\s*(\d[\d,]*\.\d{1,2})\s+"
+    r"(?:rs\.?|inr|₹)?\s*(\d[\d,]*\.\d{1,2})\s+(?:rs\.?|inr|₹)?\s*(\d[\d,]*\.\d{1,2})\s*$"
+)
+_ROUND_OFF_LINE_RE = re.compile(
+    r"(?i)\bround(?:ing)?\s*[-]?\s*off\b[^0-9+\-\n]{0,12}([+\-]?)\s*(?:rs\.?|inr|₹)?\s*([+\-]?\d[\d,]*(?:\.\d{1,2})?)"
+)
+
+
+def _is_suspicious_tax_line(text: str) -> bool:
+    return bool(_PROMPT_INJECTION_LINE_RE.search(text or ""))
+
+
+def _normalize_comp_key(raw_key: str) -> str:
+    k = raw_key.lower()
+    if k in ("ugst", "utgst"):
+        return "sgst"
+    return k
+
+
+def _add_slab_entry(
+    slabs_by_key: dict[str, dict[str, Any]],
+    comp_key: str,
+    amount: Decimal,
+    rate: Decimal | None,
+    taxable_value: Decimal | None = None,
+) -> None:
+    slab_key = format(rate.normalize(), "f") if rate is not None else "default"
+    slab = slabs_by_key.get(slab_key)
+    if slab is None:
+        slab = {
+            "rate": rate,
+            "taxableValue": taxable_value,
+            "cgst": None,
+            "sgst": None,
+            "igst": None,
+            "cess": None,
+        }
+        slabs_by_key[slab_key] = slab
+    elif slab["taxableValue"] is None and taxable_value is not None:
+        slab["taxableValue"] = taxable_value
+    prev = slab[comp_key] or Decimal("0")
+    slab[comp_key] = (prev + amount).quantize(Decimal("0.01"))
+
+
+def _finalize_slabs(slabs_by_key: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    def _sort_key(item: tuple[str, dict[str, Any]]) -> tuple[int, Decimal]:
+        rate = item[1].get("rate")
+        return (0, rate) if rate is not None else (1, Decimal("0"))
+
+    return [slab for _, slab in sorted(slabs_by_key.items(), key=_sort_key)]
+
+
 def _extract_tax_breakup_from_summary_fields(
     summary_fields: list[dict[str, Any]],
 ) -> tuple[
@@ -418,9 +481,14 @@ def _extract_tax_breakup_from_summary_fields(
     dict[str, float],
     Decimal | None,
     float | None,
+    list[dict[str, Any]],
 ]:
-    """Extract GST breakup components and optional printed taxable value from Textract SummaryFields."""
-    best_comp: dict[str, tuple[float, Decimal, Decimal | None]] = {}
+    """Extract GST breakup components, multi-slab list, and optional printed taxable value from Textract SummaryFields."""
+    components: dict[str, Decimal | None] = {k: None for k in ("cgst", "sgst", "igst", "cess")}
+    comp_rates_seen: dict[str, list[Decimal]] = {k: [] for k in ("cgst", "sgst", "igst", "cess")}
+    confidences: dict[str, float] = {}
+    slabs_by_key: dict[str, dict[str, Any]] = {}
+    seen_entries: set[tuple[str, str, Decimal]] = set()
     best_taxable: tuple[float, Decimal] | None = None
 
     for field in summary_fields:
@@ -429,6 +497,8 @@ def _extract_tax_breakup_from_summary_fields(
         value_det = field.get("ValueDetection") or {}
         val_text = value_det.get("Text")
         if not isinstance(val_text, str) or not val_text.strip():
+            continue
+        if _is_suspicious_tax_line(label_text) or _is_suspicious_tax_line(val_text):
             continue
 
         conf_raw = value_det.get("Confidence")
@@ -452,9 +522,16 @@ def _extract_tax_breakup_from_summary_fields(
                 if rate is None and amount is not None:
                     rate = _extract_rate_percent(val_text)
             if amount is not None and amount >= Decimal("0"):
-                prev = best_comp.get(comp_key)
-                if prev is None or confidence > prev[0]:
-                    best_comp[comp_key] = (confidence, amount, rate)
+                dedup_key = (comp_key, str(rate) if rate is not None else "", amount)
+                if dedup_key not in seen_entries:
+                    seen_entries.add(dedup_key)
+                    _add_slab_entry(slabs_by_key, comp_key, amount, rate)
+                    prev_total = components[comp_key] or Decimal("0")
+                    components[comp_key] = (prev_total + amount).quantize(Decimal("0.01"))
+                    if rate is not None and rate not in comp_rates_seen[comp_key]:
+                        comp_rates_seen[comp_key].append(rate)
+                    if confidence > confidences.get(comp_key, -1.0):
+                        confidences[comp_key] = confidence
             continue
 
         if _TAXABLE_VALUE_LABEL_RE.search(combined_label):
@@ -463,17 +540,13 @@ def _extract_tax_breakup_from_summary_fields(
                 if best_taxable is None or confidence > best_taxable[0]:
                     best_taxable = (confidence, taxable_amt)
 
-    components: dict[str, Decimal | None] = {k: None for k in ("cgst", "sgst", "igst", "cess")}
-    rates: dict[str, Decimal | None] = {k: None for k in ("cgst", "sgst", "igst", "cess")}
-    confidences: dict[str, float] = {}
-    for key, (conf, amt, rate) in best_comp.items():
-        components[key] = amt
-        rates[key] = rate
-        confidences[key] = conf
-
+    rates: dict[str, Decimal | None] = {
+        k: (comp_rates_seen[k][0] if len(comp_rates_seen[k]) == 1 else None)
+        for k in ("cgst", "sgst", "igst", "cess")
+    }
     taxable_val = best_taxable[1] if best_taxable is not None else None
     taxable_conf = best_taxable[0] if best_taxable is not None else None
-    return components, rates, confidences, taxable_val, taxable_conf
+    return components, rates, confidences, taxable_val, taxable_conf, _finalize_slabs(slabs_by_key)
 
 
 def _iter_ocr_line_blocks(documents: list[dict[str, Any]], top_blocks: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -534,19 +607,80 @@ def _extract_tax_breakup_from_ocr_lines(
     dict[str, float],
     Decimal | None,
     float | None,
+    list[dict[str, Any]],
 ]:
-    """Fallback extraction of GST breakup and optional taxable value from OCR LINE blocks."""
+    """Fallback extraction of multi-slab GST breakup and optional taxable value from OCR LINE blocks."""
     components: dict[str, Decimal | None] = {k: None for k in ("cgst", "sgst", "igst", "cess")}
-    rates: dict[str, Decimal | None] = {k: None for k in ("cgst", "sgst", "igst", "cess")}
+    comp_rates_seen: dict[str, list[Decimal]] = {k: [] for k in ("cgst", "sgst", "igst", "cess")}
     confidences: dict[str, float] = {}
+    slabs_by_key: dict[str, dict[str, Any]] = {}
     printed_taxable: Decimal | None = None
     taxable_conf: float | None = None
+    saw_gst_table_header = False
 
     for block in line_blocks:
         text = str(block.get("Text") or "").strip()
+        if not text or _is_suspicious_tax_line(text) or _AMBIGUOUS_COMBINED_TAX_RE.search(text):
+            continue
         conf_raw = block.get("Confidence")
         line_conf = round(float(conf_raw), 2) if isinstance(conf_raw, (int, float)) else None
 
+        lower = text.lower()
+        if ("cgst" in lower and "sgst" in lower) and ("taxable" in lower or "rate" in lower or "gst" in lower):
+            saw_gst_table_header = True
+
+        # 1. Check multi-component or single-component matches on the line (e.g. "CGST 2.5% ₹210.75 | SGST 2.5% ₹210.75")
+        matches = list(_MULTI_TAX_COMPONENT_RE.finditer(text))
+        if matches:
+            for m in matches:
+                comp_key = _normalize_comp_key(m.group(1))
+                rate_str = m.group(2)
+                amt_str = m.group(3)
+                amount = parse_amount(amt_str)
+                if amount is None or amount < Decimal("0"):
+                    continue
+                rate: Decimal | None = None
+                if rate_str:
+                    try:
+                        r = Decimal(rate_str)
+                        if r.is_finite() and Decimal("0") <= r <= Decimal("100"):
+                            rate = r
+                    except InvalidOperation:
+                        rate = None
+                _add_slab_entry(slabs_by_key, comp_key, amount, rate)
+                prev_total = components[comp_key] or Decimal("0")
+                components[comp_key] = (prev_total + amount).quantize(Decimal("0.01"))
+                if rate is not None and rate not in comp_rates_seen[comp_key]:
+                    comp_rates_seen[comp_key].append(rate)
+                if line_conf is not None and line_conf > confidences.get(comp_key, -1.0):
+                    confidences[comp_key] = line_conf
+            continue
+
+        # 2. Check tabular row under a GST header: "<rate>% <taxable> <cgst> <sgst>"
+        if saw_gst_table_header:
+            m_row = _TABLE_SLAB_ROW_RE.match(text)
+            if m_row:
+                try:
+                    rate = Decimal(m_row.group(1))
+                    taxable_amt = parse_amount(m_row.group(2))
+                    cgst_amt = parse_amount(m_row.group(3))
+                    sgst_amt = parse_amount(m_row.group(4))
+                except InvalidOperation:
+                    rate = None
+                    taxable_amt = cgst_amt = sgst_amt = None
+                if rate is not None and cgst_amt is not None and sgst_amt is not None:
+                    _add_slab_entry(slabs_by_key, "cgst", cgst_amt, rate, taxable_amt)
+                    _add_slab_entry(slabs_by_key, "sgst", sgst_amt, rate, taxable_amt)
+                    components["cgst"] = ((components["cgst"] or Decimal("0")) + cgst_amt).quantize(Decimal("0.01"))
+                    components["sgst"] = ((components["sgst"] or Decimal("0")) + sgst_amt).quantize(Decimal("0.01"))
+                    for ck in ("cgst", "sgst"):
+                        if rate not in comp_rates_seen[ck]:
+                            comp_rates_seen[ck].append(rate)
+                        if line_conf is not None and line_conf > confidences.get(ck, -1.0):
+                            confidences[ck] = line_conf
+                    continue
+
+        # 3. Legacy single-component line fallback (e.g. "CGST (9%): 81.00")
         comp_key = _match_tax_component_key(text)
         if comp_key is not None:
             pattern = dict(_TAX_COMPONENT_PATTERNS)[comp_key]
@@ -555,15 +689,17 @@ def _extract_tax_breakup_from_ocr_lines(
             amount = _extract_trailing_amount(tail)
             if amount is not None and amount >= Decimal("0"):
                 rate = _extract_rate_percent(tail) or _extract_rate_percent(text)
-                components[comp_key] = amount
-                rates[comp_key] = rate
-                if line_conf is not None:
+                _add_slab_entry(slabs_by_key, comp_key, amount, rate)
+                prev_total = components[comp_key] or Decimal("0")
+                components[comp_key] = (prev_total + amount).quantize(Decimal("0.01"))
+                if rate is not None and rate not in comp_rates_seen[comp_key]:
+                    comp_rates_seen[comp_key].append(rate)
+                if line_conf is not None and line_conf > confidences.get(comp_key, -1.0):
                     confidences[comp_key] = line_conf
             continue
 
         m_taxable = _TAXABLE_VALUE_LABEL_RE.search(text)
         if m_taxable:
-            # Skip multi-component lines even if they mention taxable
             hits = [k for k, pat in _TAX_COMPONENT_PATTERNS if pat.search(text)]
             if not hits:
                 amt = _extract_trailing_amount(text[m_taxable.end() :])
@@ -571,7 +707,43 @@ def _extract_tax_breakup_from_ocr_lines(
                     printed_taxable = amt
                     taxable_conf = line_conf
 
-    return components, rates, confidences, printed_taxable, taxable_conf
+    rates: dict[str, Decimal | None] = {
+        k: (comp_rates_seen[k][0] if len(comp_rates_seen[k]) == 1 else None)
+        for k in ("cgst", "sgst", "igst", "cess")
+    }
+    return components, rates, confidences, printed_taxable, taxable_conf, _finalize_slabs(slabs_by_key)
+
+
+def _extract_round_off(
+    summary_fields: list[dict[str, Any]],
+    line_blocks: list[dict[str, Any]],
+) -> Decimal | None:
+    """Extract optional signed round-off adjustment (e.g. Round Off +0.26 or -0.45)."""
+    for field in summary_fields:
+        label_text = str((field.get("LabelDetection") or {}).get("Text") or "")
+        val_text = str((field.get("ValueDetection") or {}).get("Text") or "")
+        if _is_suspicious_tax_line(label_text) or _is_suspicious_tax_line(val_text):
+            continue
+        if re.search(r"(?i)\bround(?:ing)?\s*[-]?\s*off\b", label_text):
+            cleaned = val_text.strip()
+            neg = cleaned.startswith("-") or cleaned.startswith("(")
+            amt = parse_amount(cleaned)
+            if amt is not None:
+                return (-abs(amt)) if neg else amt
+
+    for block in line_blocks:
+        text = str(block.get("Text") or "").strip()
+        if not text or _is_suspicious_tax_line(text) or _AMBIGUOUS_COMBINED_TAX_RE.search(text):
+            continue
+        m = _ROUND_OFF_LINE_RE.search(text)
+        if m:
+            sign = m.group(1) or ""
+            raw_val = m.group(2) or ""
+            neg = sign == "-" or raw_val.startswith("-")
+            amt = parse_amount(raw_val)
+            if amt is not None:
+                return (-abs(amt)) if neg else amt
+    return None
 
 
 def _derive_taxable_value(
@@ -755,12 +927,14 @@ def normalize_textract_expense(
     gstin = extract_gstin(tax_payer_texts) or extract_gstin(all_texts)
 
     # Extract GST breakup: SummaryFields first, then LINE blocks fallback, else None.
+    # If OCR LINE blocks captured more tax slabs (or match printed tax better) than SummaryFields, prefer OCR lines.
     (
         sf_components,
         sf_rates,
         sf_tax_conf,
         sf_taxable_val,
         sf_taxable_conf,
+        sf_slabs,
     ) = _extract_tax_breakup_from_summary_fields(all_summary_fields)
 
     line_blocks = _iter_ocr_line_blocks(documents, response.get("Blocks"))
@@ -770,23 +944,43 @@ def normalize_textract_expense(
         ocr_tax_conf,
         ocr_taxable_val,
         ocr_taxable_conf,
+        ocr_slabs,
     ) = _extract_tax_breakup_from_ocr_lines(line_blocks)
 
-    if any(v is not None for v in sf_components.values()):
+    round_off = _extract_round_off(all_summary_fields, line_blocks)
+
+    has_sf = any(v is not None for v in sf_components.values())
+    has_ocr = any(v is not None for v in ocr_components.values())
+
+    prefer_ocr = False
+    if has_ocr and not has_sf:
+        prefer_ocr = True
+    elif has_ocr and has_sf:
+        sf_sum = sum((v or Decimal("0")) for v in sf_components.values())
+        ocr_sum = sum((v or Decimal("0")) for v in ocr_components.values())
+        if len(ocr_slabs) > len(sf_slabs):
+            prefer_ocr = True
+        elif tax is not None and abs(ocr_sum - tax) < abs(sf_sum - tax):
+            prefer_ocr = True
+
+    if has_sf and not prefer_ocr:
         tax_components = sf_components
         tax_rates = sf_rates
+        tax_slabs = sf_slabs
         tax_breakup_source = "TEXTRACT_FIELD"
         for k, v in sf_tax_conf.items():
             field_confidence[k] = v
-    elif any(v is not None for v in ocr_components.values()):
+    elif has_ocr:
         tax_components = ocr_components
         tax_rates = ocr_rates
+        tax_slabs = ocr_slabs
         tax_breakup_source = "OCR_LINES"
         for k, v in ocr_tax_conf.items():
             field_confidence[k] = v
     else:
         tax_components = {k: None for k in ("cgst", "sgst", "igst", "cess")}
         tax_rates = {k: None for k in ("cgst", "sgst", "igst", "cess")}
+        tax_slabs = []
         tax_breakup_source = "NONE"
 
     printed_taxable_val = sf_taxable_val if sf_taxable_val is not None else ocr_taxable_val
@@ -820,6 +1014,7 @@ def normalize_textract_expense(
         "currency": currency,
         "subtotal": subtotal,
         "tax": tax,
+        "roundOff": round_off,
         "total": total,
         "taxableValue": taxable_value,
         "cgst": tax_components["cgst"],
@@ -827,6 +1022,7 @@ def normalize_textract_expense(
         "igst": tax_components["igst"],
         "cess": tax_components["cess"],
         "rates": tax_rates,
+        "taxSlabs": tax_slabs,
         "taxBreakupSource": tax_breakup_source,
         "taxableValueDerived": taxable_value_derived,
         "gstin": gstin,
@@ -909,6 +1105,7 @@ def extraction_to_dynamodb_fields(extraction: dict[str, Any]) -> dict[str, Any]:
         "currency": extraction.get("currency"),
         "subtotal": _to_decimal(extraction.get("subtotal")),
         "tax": _to_decimal(extraction.get("tax")),
+        "roundOff": _to_decimal(extraction.get("roundOff")),
         "total": _to_decimal(extraction.get("total")),
         "taxableValue": _to_decimal(extraction.get("taxableValue")),
         "cgst": _to_decimal(extraction.get("cgst")),
@@ -919,6 +1116,18 @@ def extraction_to_dynamodb_fields(extraction: dict[str, Any]) -> dict[str, Any]:
             k: _to_decimal((extraction.get("rates") or {}).get(k))
             for k in ("cgst", "sgst", "igst", "cess")
         },
+        "taxSlabs": [
+            {
+                "rate": _to_decimal(slab.get("rate")),
+                "taxableValue": _to_decimal(slab.get("taxableValue")),
+                "cgst": _to_decimal(slab.get("cgst")),
+                "sgst": _to_decimal(slab.get("sgst")),
+                "igst": _to_decimal(slab.get("igst")),
+                "cess": _to_decimal(slab.get("cess")),
+            }
+            for slab in (extraction.get("taxSlabs") or [])
+            if isinstance(slab, dict)
+        ],
         "taxBreakupSource": extraction.get("taxBreakupSource") or "NONE",
         "taxableValueDerived": bool(extraction.get("taxableValueDerived", False)),
         "gstin": extraction.get("gstin"),

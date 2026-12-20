@@ -1,7 +1,9 @@
-"""Lambda handler for GET /analytics/summary and GET /analytics/gst."""
+"""Lambda handler for GET /analytics/summary, /analytics/gst, /analytics/guidance, and POST /analytics/guidance/snooze."""
 
 from __future__ import annotations
 
+import os
+from datetime import timedelta
 from typing import Any
 
 from analytics import (
@@ -9,19 +11,28 @@ from analytics import (
     compute_gst_summary,
     current_financial_year_start,
     financial_year_range,
+    ist_today,
     month_range,
     parse_iso_date,
     previous_period_range,
     resolve_relative_period,
 )
 from config import get_expenses_table_name
-from db import batch_get_expenses, count_user_expense_backlog, query_expenses_by_date_range
+from db import (
+    batch_get_expenses,
+    count_user_expense_backlog,
+    get_dynamodb_resource,
+    query_expenses_by_date_range,
+)
+from guidance_engine import compute_guidance_facts, compose_guidance_message
 from utils import (
     error_response,
     extract_request_id,
     extract_user_id,
     get_logger,
     json_response,
+    parse_json_body,
+    utc_now_iso,
 )
 
 logger = get_logger(__name__)
@@ -144,8 +155,97 @@ def _handle_gst(user_id: str, params: dict[str, Any], request_id: str | None) ->
     return json_response(200, report)
 
 
+def _load_guidance_prefs(user_id: str) -> dict[str, Any]:
+    table_name = os.environ.get("USER_PREFS_TABLE", "").strip()
+    if not table_name:
+        return {"language": "en", "snoozed": [], "enabled": True}
+    item = get_dynamodb_resource().Table(table_name).get_item(Key={"userId": user_id}).get("Item") or {}
+    return {
+        "language": str(item.get("guidanceLanguage") or "en"),
+        "snoozed": list(item.get("guidanceSnoozedCategories") or []),
+        "enabled": bool(item.get("guidanceEnabled", True)),
+    }
+
+
+def _handle_guidance(user_id: str, request_id: str | None) -> dict[str, Any]:
+    today = ist_today()
+    from_date = (today - timedelta(days=400)).isoformat()
+    to_date = today.isoformat()
+    prefs = _load_guidance_prefs(user_id)
+    expenses_table = get_expenses_table_name()
+    index_items = query_expenses_by_date_range(expenses_table, user_id, from_date, to_date, raw=True)
+    item_ids = [str(it["expenseId"]) for it in index_items if it.get("expenseId")]
+    items = batch_get_expenses(expenses_table, user_id, item_ids, raw=True) if item_ids else []
+
+    facts = compute_guidance_facts(
+        items,
+        today,
+        snoozed_categories=prefs["snoozed"],
+    )
+    message, used_llm = compose_guidance_message(facts, language=prefs["language"])
+    logger.info(
+        "Computed adaptive guidance",
+        extra={
+            "requestId": request_id,
+            "userId": user_id,
+            "status": facts["headline_status"],
+            "learning": facts["learning"],
+        },
+    )
+    return json_response(
+        200,
+        {
+            "enabled": prefs["enabled"],
+            "language": prefs["language"],
+            "snoozedCategories": prefs["snoozed"],
+            "message": message,
+            "usedLlm": used_llm,
+            "facts": facts,
+        },
+    )
+
+
+def _handle_guidance_snooze(
+    user_id: str,
+    event: dict[str, Any],
+    request_id: str | None,
+) -> dict[str, Any]:
+    try:
+        body = parse_json_body(event)
+    except ValueError as exc:
+        return error_response(400, "INVALID_JSON", str(exc))
+
+    category = str(body.get("category") or "").strip()
+    if not category or len(category) > 60:
+        return error_response(400, "INVALID_CATEGORY", "category is required (1-60 chars).")
+
+    action = str(body.get("action") or "snooze").strip().lower()
+    if action not in ("snooze", "unsnooze"):
+        return error_response(400, "INVALID_ACTION", "action must be 'snooze' or 'unsnooze'.")
+
+    table_name = os.environ.get("USER_PREFS_TABLE", "").strip()
+    if not table_name:
+        return error_response(500, "CONFIG_ERROR", "USER_PREFS_TABLE is not configured.")
+
+    prefs = _load_guidance_prefs(user_id)
+    current = [c for c in prefs["snoozed"] if str(c).lower() != category.lower()]
+    if action == "snooze":
+        current.append(category)
+
+    get_dynamodb_resource().Table(table_name).update_item(
+        Key={"userId": user_id},
+        UpdateExpression="SET guidanceSnoozedCategories = :s, updatedAt = :now",
+        ExpressionAttributeValues={":s": current, ":now": utc_now_iso()},
+    )
+    logger.info(
+        "Updated guidance snooze list",
+        extra={"requestId": request_id, "userId": user_id, "action": action, "count": len(current)},
+    )
+    return json_response(200, {"snoozedCategories": current})
+
+
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
-    """Route GET /analytics/summary and GET /analytics/gst."""
+    """Route GET /analytics/summary, /analytics/gst, /analytics/guidance, and POST /analytics/guidance/snooze."""
     request_id = extract_request_id(event)
     user_id = extract_user_id(event)
     if not user_id:
@@ -163,5 +263,9 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return _handle_summary(user_id, params, request_id)
     if method == "GET" and raw_path.endswith("/analytics/gst"):
         return _handle_gst(user_id, params, request_id)
+    if method == "GET" and raw_path.endswith("/analytics/guidance"):
+        return _handle_guidance(user_id, request_id)
+    if method == "POST" and raw_path.endswith("/analytics/guidance/snooze"):
+        return _handle_guidance_snooze(user_id, event, request_id)
 
     return error_response(405, "METHOD_NOT_ALLOWED", "Unsupported method or route.")

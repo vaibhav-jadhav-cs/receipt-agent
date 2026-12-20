@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import sys
+import time
 from decimal import Decimal, InvalidOperation
+from statistics import median
 from typing import Any
 
+import boto3
+from botocore.exceptions import ClientError
+
+from autopilot_policy import (
+    build_audit_record,
+    compute_vendor_stats_from_history,
+    detect_auto_tags,
+    evaluate_auto_approve,
+    normalize_autopilot_settings,
+)
 from config import ExpenseStatus, get_expenses_table_name
-from db import put_expense_if_not_exists, query_dup_hash_matches, query_user_expenses_capped
+from db import (
+    put_expense_if_not_exists,
+    query_dup_hash_matches,
+    query_expenses_by_vendor_key,
+    query_user_expenses_capped,
+    sanitize_for_dynamodb,
+)
 from parsing import extraction_to_dynamodb_fields
 from refunds import (
     find_refund_match_candidates,
@@ -15,7 +37,7 @@ from refunds import (
     validate_document_type,
     validate_payment_method,
 )
-from utils import get_logger, is_account_deleting, utc_now_iso
+from utils import get_logger, is_account_deleting, safe_log, utc_now_iso
 from validation import compute_dup_hash
 from vendor_key import normalize_vendor_key
 
@@ -147,7 +169,200 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         except Exception:
             item["suggestedMatches"] = []
 
+    # Deterministic Autopilot evaluation (fail-closed, idempotent audit write, EMF metrics)
+    autopilot_audits: list[dict[str, Any]] = []
+    prefs_tbl_name = os.environ.get("USER_PREFS_TABLE", "").strip()
+    audit_tbl_name = os.environ.get("AUTOPILOT_AUDIT_TABLE", "").strip()
+    ap_metric_name = "AutopilotHeldBack"
+    ap_failing_codes: list[str] = []
+
+    if is_credit:
+        ap_failing_codes = ["CREDIT_NOTE"]
+        item["autopilotReason"] = "Credit note requires manual review or refund matching."
+        item["autopilotDecision"] = {
+            "approved": False,
+            "rule": "CREDIT_NOTE",
+            "failingCodes": ap_failing_codes,
+            "reason": item["autopilotReason"],
+        }
+    elif prefs_tbl_name:
+        try:
+            ddb = boto3.resource("dynamodb")
+            pref = ddb.Table(prefs_tbl_name).get_item(Key={"userId": user_id}).get("Item") or {}
+            ap_settings = normalize_autopilot_settings(pref.get("autopilotSettings"))
+            if ap_settings["optedIn"] and ap_settings["level"] != "OFF":
+                dup_ids: list[str] = []
+                if dup_hash:
+                    dup_ids = [eid for eid in query_dup_hash_matches(table_name, user_id, dup_hash) if eid != receipt_id]
+                if dup_ids and ap_settings["rules"].get("duplicateMerge", True):
+                    before_snap = {"hidden": False, "status": status, "needsReview": needs_review}
+                    item["hidden"] = True
+                    item["mergedInto"] = dup_ids[0]
+                    item["notes"] = "merged duplicate"
+                    item["autopilotReason"] = f"Merged exact duplicate into {dup_ids[0][:8]}"
+                    item["autopilotDecision"] = {
+                        "approved": False,
+                        "rule": "MERGE_DUPLICATE",
+                        "failingCodes": ["DUPLICATE_DETECTED"],
+                        "reason": item["autopilotReason"],
+                    }
+                    ap_failing_codes = ["DUPLICATE_DETECTED"]
+                    ap_metric_name = "AutopilotApproved"
+                    autopilot_audits.append(
+                        build_audit_record(
+                            user_id,
+                            what="MERGE_DUPLICATE",
+                            why=f"Exact duplicate hash matched existing expense {dup_ids[0]}",
+                            before=before_snap,
+                            after={"hidden": True, "mergedInto": dup_ids[0], "notes": "merged duplicate"},
+                            target_table=table_name,
+                            target_key={"userId": user_id, "expenseId": receipt_id},
+                            expense_id=receipt_id,
+                            audit_id=f"MERGE_DUPLICATE#{receipt_id}",
+                        )
+                    )
+                else:
+                    v_stats: dict[str, Any] = {"confirmedCount": 0, "usualAmount": None}
+                    if vendor_key:
+                        hist = query_expenses_by_vendor_key(table_name, user_id, vendor_key)
+                        confirmed = [h for h in hist if h.get("expenseId") != receipt_id and h.get("status") == "CONFIRMED"]
+                        v_stats = compute_vendor_stats_from_history(confirmed)
+                    decision = evaluate_auto_approve(
+                        item,
+                        settings=ap_settings,
+                        vendor_stats=v_stats,
+                        is_duplicate=bool(dup_ids),
+                    )
+                    ap_failing_codes = list(decision.get("failingCodes") or ([] if decision["approved"] else [decision["rule"]]))
+                    ap_reasons = list(
+                        decision.get("reasons")
+                        or ([] if decision["approved"] else [{"code": decision["rule"], "humanSentence": decision["reason"]}])
+                    )
+                    if not decision["approved"] and not ap_reasons:
+                        safe_log(
+                            logger,
+                            "WARNING",
+                            "autopilot_held_back_empty_reasons",
+                            extra={"expenseIdHash": hashlib.sha256(str(receipt_id).encode("utf-8")).hexdigest()[:12]},
+                        )
+                    item["autopilotReason"] = decision["reason"]
+                    item["autopilotReasons"] = ap_reasons
+                    item["autopilotDecision"] = {
+                        "approved": bool(decision["approved"]),
+                        "rule": decision["rule"],
+                        "failingCodes": ap_failing_codes,
+                        "reason": decision["reason"],
+                        "reasons": ap_reasons,
+                    }
+                    if decision["approved"]:
+                        ap_metric_name = "AutopilotApproved"
+                        if decision.get("gstinWarning"):
+                            item["gstinWarning"] = decision["gstinWarning"]
+                            item["gstinIssueCode"] = decision.get("gstinIssueCode") or "GSTIN_CHECKSUM_MISMATCH"
+                        if decision.get("taxBreakupWarning"):
+                            item["taxBreakupWarning"] = decision["taxBreakupWarning"]
+                            item["taxBreakupIssueCode"] = decision.get("taxBreakupIssueCode") or "TAX_BREAKUP_INCOMPLETE"
+                        before_snap = {"status": status, "needsReview": needs_review, "autopilotApproved": False}
+                        item["status"] = ExpenseStatus.CONFIRMED.value
+                        item["needsReview"] = False
+                        item["autopilotApproved"] = True
+                        status = ExpenseStatus.CONFIRMED.value
+                        needs_review = False
+                        autopilot_audits.append(
+                            build_audit_record(
+                                user_id,
+                                what="AUTO_APPROVE",
+                                why=decision["reason"],
+                                before=before_snap,
+                                after={"status": status, "needsReview": False, "autopilotApproved": True},
+                                target_table=table_name,
+                                target_key={"userId": user_id, "expenseId": receipt_id},
+                                expense_id=receipt_id,
+                                audit_id=f"AUTO_APPROVE#{receipt_id}",
+                            )
+                        )
+                    else:
+                        # Fail closed to NEEDS_REVIEW when held back
+                        item["status"] = ExpenseStatus.NEEDS_REVIEW.value
+                        item["needsReview"] = True
+                        status = ExpenseStatus.NEEDS_REVIEW.value
+                        needs_review = True
+                if ap_settings["rules"].get("autoTag", True) and not item.get("hidden"):
+                    tag_info = detect_auto_tags(item)
+                    if tag_info["tags"]:
+                        item["tags"] = sorted(set(list(item.get("tags") or []) + tag_info["tags"]))
+                    if tag_info["suggestedExpenseType"] and not item.get("expenseType"):
+                        item["suggestedExpenseType"] = tag_info["suggestedExpenseType"]
+            else:
+                ap_failing_codes = ["AUTOPILOT_OFF"]
+                item["autopilotReason"] = "Autopilot is paused."
+                item["autopilotDecision"] = {
+                    "approved": False,
+                    "rule": "AUTOPILOT_OFF",
+                    "failingCodes": ap_failing_codes,
+                    "reason": item["autopilotReason"],
+                }
+        except Exception:
+            # Fail closed on any settings/DB read error: force NEEDS_REVIEW, never auto-approve
+            ap_metric_name = "AutopilotError"
+            ap_failing_codes = ["SETTINGS_READ_FAILED"]
+            item["status"] = ExpenseStatus.NEEDS_REVIEW.value
+            item["needsReview"] = True
+            status = ExpenseStatus.NEEDS_REVIEW.value
+            needs_review = True
+            item["autopilotReason"] = "Could not verify Autopilot settings; held for review."
+            item["autopilotDecision"] = {
+                "approved": False,
+                "rule": "SETTINGS_READ_FAILED",
+                "failingCodes": ap_failing_codes,
+                "reason": item["autopilotReason"],
+            }
+
+    exp_hash = hashlib.sha256(str(receipt_id).encode("utf-8")).hexdigest()[:12]
+    safe_log(
+        logger,
+        "INFO",
+        "autopilot_decision",
+        extra={
+            "expenseIdHash": exp_hash,
+            "decision": ap_metric_name,
+            "failingCodes": ap_failing_codes,
+        },
+    )
+    # Emit CloudWatch Embedded Metric Format (EMF) line for AutopilotApproved / AutopilotHeldBack / AutopilotError
+    sys.stdout.write(
+        json.dumps(
+            {
+                "_aws": {
+                    "Timestamp": int(time.time() * 1000),
+                    "CloudWatchMetrics": [
+                        {
+                            "Namespace": "ReceiptAgent/Autopilot",
+                            "Dimensions": [["Decision"]],
+                            "Metrics": [{"Name": ap_metric_name, "Unit": "Count"}],
+                        }
+                    ],
+                },
+                "Decision": ap_metric_name,
+                ap_metric_name: 1,
+            }
+        ) + "\n"
+    )
+
     created = put_expense_if_not_exists(table_name, item)
+    if created and audit_tbl_name and autopilot_audits:
+        try:
+            audit_tbl = boto3.resource("dynamodb").Table(audit_tbl_name)
+            for rec in autopilot_audits:
+                try:
+                    audit_tbl.put_item(
+                        Item=sanitize_for_dynamodb(rec),
+                        ConditionExpression="attribute_not_exists(auditId)",
+                    )
+                except ClientError:
+                    pass
+        except Exception:
+            pass
     logger.info(
         "Saved expense record" if created else "Expense record already exists; skipped overwrite",
         extra={

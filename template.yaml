@@ -285,9 +285,58 @@ Parameters:
     Default: ""
     Description: Optional customer-managed KMS key ARN used to encrypt the SSM SecureString parameter (leave empty for default AWS-managed key).
 
+  TelegramBotTokenParam:
+    Type: String
+    Default: /receipt-agent/dev/telegram-bot-token
+    AllowedPattern: "^/[A-Za-z0-9_./-]+$"
+    Description: SSM Parameter Store SecureString name holding the Telegram bot token (never the secret value).
+
+  TelegramWebhookSecretParam:
+    Type: String
+    Default: /receipt-agent/dev/telegram-webhook-secret
+    AllowedPattern: "^/[A-Za-z0-9_./-]+$"
+    Description: SSM Parameter Store SecureString name holding the Telegram webhook secret token.
+
+  TelegramBotUsername:
+    Type: String
+    Default: ReceiptAgentBot
+    Description: Telegram bot username (without @).
+
+  WelcomeEmailFromAddress:
+    Type: String
+    Default: ""
+    Description: Verified Amazon SES sender email address for Cognito PostConfirmation welcome emails (leave empty to disable).
+
+  EnableTelegram:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable Telegram bot capability reporting in ChatAgent app_help tool and allowlist.
+
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address to subscribe to CloudWatch alarm SNS notifications (leave empty to skip subscription).
+
+  BatchMaxItems:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 500
+    Description: Maximum number of bills allowed in a single One-Tap Outputs batch.
+
+  BatchQuietSeconds:
+    Type: Number
+    Default: 90
+    MinValue: 10
+    Description: Quiet window in seconds before a Telegram batch auto-summarises.
+
 Conditions:
   HasGeminiKmsKey: !Not [!Equals [!Ref GeminiApiKeyKmsKeyArn, ""]]
   HasSenderEmail: !Not [!Equals [!Ref SenderEmail, ""]]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   EnableDeletionProtection: !Equals [!Ref DeletionProtection, "true"]
   EnableOptionalMfa: !Equals [!Ref MfaMode, "OPTIONAL"]
 
@@ -415,9 +464,8 @@ Resources:
           AttributeType: S
         - AttributeName: dupHash
           AttributeType: S
-        # Temporarily commented out while ByDate is created (DynamoDB allows 1 GSI change per update):
-        # - AttributeName: vendorKey
-        #   AttributeType: S
+        - AttributeName: vendorKey
+          AttributeType: S
         - AttributeName: invoiceDate
           AttributeType: S
       KeySchema:
@@ -434,15 +482,14 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: KEYS_ONLY
-        # Re-enable in a follow-up `sam deploy` after `ByDate` finishes creating:
-        # - IndexName: ByVendorKey
-        #   KeySchema:
-        #     - AttributeName: userId
-        #       KeyType: HASH
-        #     - AttributeName: vendorKey
-        #       KeyType: RANGE
-        #   Projection:
-        #     ProjectionType: ALL
+        - IndexName: ByVendorKey
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: vendorKey
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
         - IndexName: ByDate
           KeySchema:
             - AttributeName: userId
@@ -818,6 +865,38 @@ Resources:
         RecoveryMechanisms:
           - Name: verified_email
             Priority: 1
+      LambdaConfig:
+        PostConfirmation: !GetAtt WelcomeEmailFunction.Arn
+
+  WelcomeEmailFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-welcome-email"
+      CodeUri: backend/functions/welcome_email/
+      Description: Cognito PostConfirmation trigger that sends a welcome email via Amazon SES.
+      Environment:
+        Variables:
+          WELCOME_EMAIL_FROM_ADDRESS: !Ref WelcomeEmailFromAddress
+          SES_REGION: !Ref SesRegion
+          TELEGRAM_BOT_USERNAME: !Ref TelegramBotUsername
+          FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowSendWelcomeEmailViaSes
+              Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: !Sub "arn:${AWS::Partition}:ses:${SesRegion}:${AWS::AccountId}:identity/*"
+
+  WelcomeEmailCognitoPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt WelcomeEmailFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt CognitoUserPool.Arn
 
   CognitoUserPoolClient:
     Type: AWS::Cognito::UserPoolClient
@@ -1021,7 +1100,12 @@ Resources:
         Variables:
           RECEIPTS_BUCKET: !Ref ReceiptsBucket
           RECEIPTS_TABLE: !Ref ReceiptsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
           EXPENSES_TABLE: !Ref ExpensesTable
+          BATCHES_TABLE: !Ref BatchesTable
+          BATCH_ITEMS_TABLE: !Ref BatchItemsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
+          BATCH_QUIET_SECONDS: !Ref BatchQuietSeconds
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1153,6 +1237,9 @@ Resources:
               Resource:
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
                 - !Sub "${PriceObservationsTable.Arn}/index/ByExpenseId"
       Events:
         GetExpenseDetail:
@@ -1286,6 +1373,7 @@ Resources:
       Environment:
         Variables:
           EXPENSES_TABLE: !Ref ExpensesTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1298,6 +1386,12 @@ Resources:
               Resource:
                 - !GetAtt ExpensesTable.Arn
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowReadWriteGuidancePrefs
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UserPrefsTable.Arn
       Events:
         GetAnalyticsSummary:
           Type: HttpApi
@@ -1311,6 +1405,18 @@ Resources:
             ApiId: !Ref ReceiptApi
             Path: /analytics/gst
             Method: GET
+        GetAnalyticsGuidance:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /analytics/guidance
+            Method: GET
+        PostAnalyticsGuidanceSnooze:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /analytics/guidance/snooze
+            Method: POST
 
   ExportFunction:
     Type: AWS::Serverless::Function
@@ -1384,6 +1490,11 @@ Resources:
           PRICE_OBSERVATIONS_TABLE: !Ref PriceObservationsTable
           USER_PREFS_TABLE: !Ref UserPrefsTable
           MAX_CHAT_MESSAGES_PER_USER_PER_DAY: !Ref MaxChatMessagesPerUserPerDay
+          ENABLE_TELEGRAM: !Ref EnableTelegram
+          TELEGRAM_BOT_USERNAME: !Ref TelegramBotUsername
+          BATCHES_TABLE: !Ref BatchesTable
+          BATCH_ITEMS_TABLE: !Ref BatchItemsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1426,6 +1537,9 @@ Resources:
                 - !GetAtt WarrantyItemsTable.Arn
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
             - Sid: AllowManageChatSessions
               Effect: Allow
               Action:
@@ -1606,6 +1720,13 @@ Resources:
           RECEIPT_HASHES_TABLE: !Ref ReceiptHashesTable
           EXPENSE_DRAFTS_TABLE: !Ref ExpenseDraftsTable
           SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
+          SUPPLIERS_TABLE: !Ref SuppliersTable
+          SUPPLIER_PAYMENTS_TABLE: !Ref SupplierPaymentsTable
+          PAYABLE_DRAFTS_TABLE: !Ref PayableDraftsTable
+          BATCHES_TABLE: !Ref BatchesTable
+          BATCH_ITEMS_TABLE: !Ref BatchItemsTable
+          BATCH_SPLITS_TABLE: !Ref BatchSplitsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
           COGNITO_USER_POOL_ID: !Ref CognitoUserPool
           RECEIPTS_BUCKET: !Ref ReceiptsBucket
           EXPORT_MAX_RECEIPTS: !Ref ExportMaxReceipts
@@ -1644,10 +1765,21 @@ Resources:
                 - !GetAtt WarrantyItemsTable.Arn
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
                 - !GetAtt MonthlySummariesTable.Arn
                 - !GetAtt ReceiptHashesTable.Arn
                 - !GetAtt ExpenseDraftsTable.Arn
                 - !GetAtt SubscriptionsTable.Arn
+                - !GetAtt SuppliersTable.Arn
+                - !GetAtt SupplierPaymentsTable.Arn
+                - !GetAtt PayableDraftsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
+                - !GetAtt BatchSplitsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
             - Sid: AllowReadOriginalReceiptsOnly
               Effect: Allow
               Action:
@@ -1862,6 +1994,10 @@ Resources:
           SENDER_EMAIL: !Ref SenderEmail
           SES_REGION: !Ref SesRegion
           FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+          ENABLE_TELEGRAM: !Ref EnableTelegram
+          TELEGRAM_LINKS_TABLE: !Ref TelegramLinksTable
+          TELEGRAM_BOT_TOKEN_PARAM: !Ref TelegramBotTokenParam
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -1872,6 +2008,11 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowWriteAutopilotAudit
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt AutopilotAuditTable.Arn
             - Sid: AllowRateLimitTestEmail
               Effect: Allow
               Action:
@@ -1907,6 +2048,693 @@ Resources:
             ApiId: !Ref ReceiptApi
             Path: /me/prefs/test-email
             Method: POST
+        GetMySetup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/setup
+            Method: GET
+        PutMySetup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/setup
+            Method: PUT
+        PostSwitchAccountType:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/setup/switch-account-type
+            Method: POST
+        PostDismissSetup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/setup/dismiss
+            Method: POST
+
+  # ---------------------------------------------------------------------------
+  # Supplier Credit (Udhaar) Manager (Phase 1)
+  # ---------------------------------------------------------------------------
+  SuppliersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-suppliers"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: supplierKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: supplierKey
+          KeyType: RANGE
+
+  SupplierPaymentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-supplier-payments"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: paymentSk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: paymentSk
+          KeyType: RANGE
+
+  PayableDraftsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-payable-drafts"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: draftId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: draftId
+          KeyType: RANGE
+
+  PayablesApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-payables-api"
+      CodeUri: backend/functions/payables_api/
+      Description: Supplier Credit (Udhaar) Manager API for ledgers, payments, terms, and parsed drafts.
+      Environment:
+        Variables:
+          EXPENSES_TABLE: !Ref ExpensesTable
+          SUPPLIERS_TABLE: !Ref SuppliersTable
+          SUPPLIER_PAYMENTS_TABLE: !Ref SupplierPaymentsTable
+          PAYABLE_DRAFTS_TABLE: !Ref PayableDraftsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowCheckUserDeletionStatusPayables
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowReadUpdateExpensesForPayables
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ExpensesTable.Arn
+            - Sid: AllowReadWriteSuppliers
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource: !GetAtt SuppliersTable.Arn
+            - Sid: AllowReadWriteSupplierPayments
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource: !GetAtt SupplierPaymentsTable.Arn
+            - Sid: AllowReadWritePayableDrafts
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt PayableDraftsTable.Arn
+      Events:
+        GetPayables:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables
+            Method: GET
+        GetSupplierLedger:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables/suppliers/{supplierKey}
+            Method: GET
+        PatchSupplier:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables/suppliers/{supplierKey}
+            Method: PATCH
+        PostPayablesParse:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables/parse
+            Method: POST
+        PostConfirmPayableDraft:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables/drafts/{draftId}/confirm
+            Method: POST
+        DeletePayableDraft:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables/drafts/{draftId}
+            Method: DELETE
+        PostExpensePayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables/{expenseId}/payments
+            Method: POST
+        PatchExpenseTerms:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /payables/{expenseId}/terms
+            Method: PATCH
+
+  # ---------------------------------------------------------------------------
+  # One-Tap Outputs (Batches, GST Pack, Reimbursement, Split)
+  # ---------------------------------------------------------------------------
+  BatchesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-batches"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: batchId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: batchId
+          KeyType: RANGE
+
+  BatchItemsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-batch-items"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: itemSk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: itemSk
+          KeyType: RANGE
+
+  BatchSplitsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-batch-splits"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: batchId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: batchId
+          KeyType: RANGE
+
+  BatchesApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-batches-api"
+      CodeUri: backend/functions/batches_api/
+      Timeout: 25
+      MemorySize: 512
+      Description: One-Tap Outputs batch sessions, GST pack trigger, reimbursement sheet, and split calculator.
+      Environment:
+        Variables:
+          BATCHES_TABLE: !Ref BatchesTable
+          BATCH_ITEMS_TABLE: !Ref BatchItemsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
+          BATCH_SPLITS_TABLE: !Ref BatchSplitsTable
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+          EXPORT_JOBS_TABLE: !Ref ExportJobsTable
+          JOBS_WORKER_FUNCTION_NAME: !Ref JobsWorkerFunction
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          BATCH_MAX_ITEMS: !Ref BatchMaxItems
+          PACKS_PER_USER_PER_DAY: !Ref PacksPerUserPerDay
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowCheckUserDeletionStatusBatches
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowReadWriteBatchesAndItemsAndSplits
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
+                - !GetAtt BatchSplitsTable.Arn
+            - Sid: AllowReadReceiptsAndExpensesForBatches
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ReceiptsTable.Arn
+                - !GetAtt ExpensesTable.Arn
+            - Sid: AllowRateLimitBatchOutputs
+              Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowCreateExportJobsForBatchPack
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource: !GetAtt ExportJobsTable.Arn
+            - Sid: AllowInvokeJobsWorkerForBatchPack
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt JobsWorkerFunction.Arn
+            - Sid: AllowReadWriteBatchOutputsInExportsPrefix
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub "${ReceiptsBucket.Arn}/exports/*"
+      Events:
+        GetBatches:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches
+            Method: GET
+        PostBatches:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches
+            Method: POST
+        GetBatchDetail:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches/{batchId}
+            Method: GET
+        PostBatchItems:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches/{batchId}/items
+            Method: POST
+        PostBatchClose:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches/{batchId}/close
+            Method: POST
+        PostBatchGstPack:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches/{batchId}/outputs/gst-pack
+            Method: POST
+        PostBatchReimbursement:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches/{batchId}/outputs/reimbursement
+            Method: POST
+        PostBatchSplitParse:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches/{batchId}/split/parse
+            Method: POST
+        PutBatchSplit:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /batches/{batchId}/split
+            Method: PUT
+
+  # ---------------------------------------------------------------------------
+  # Telegram Bot Webhook Integration
+  # ---------------------------------------------------------------------------
+  TelegramLinksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-telegram-links"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: chatId
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: chatId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: ByUserId
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  TelegramLinkCodesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-telegram-link-codes"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: code
+          AttributeType: S
+      KeySchema:
+        - AttributeName: code
+          KeyType: HASH
+
+  TelegramLinkApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-telegram-link-api"
+      CodeUri: backend/functions/telegram_link_api/
+      Description: JWT-authenticated endpoints to check status, create link codes, and unlink Telegram bot.
+      Environment:
+        Variables:
+          TELEGRAM_BOT_USERNAME: !Ref TelegramBotUsername
+          TELEGRAM_LINKS_TABLE: !Ref TelegramLinksTable
+          TELEGRAM_LINK_CODES_TABLE: !Ref TelegramLinkCodesTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowQueryDeleteTelegramLinksByUser
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:DeleteItem
+              Resource:
+                - !GetAtt TelegramLinksTable.Arn
+                - !Sub "${TelegramLinksTable.Arn}/index/ByUserId"
+            - Sid: AllowPutTelegramLinkCodes
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt TelegramLinkCodesTable.Arn
+      Events:
+        GetMyTelegram:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/telegram
+            Method: GET
+        PostMyTelegramLinkCode:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/telegram/link-code
+            Method: POST
+        DeleteMyTelegram:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /me/telegram
+            Method: DELETE
+
+  TelegramWebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-telegram-webhook"
+      CodeUri: backend/functions/telegram_webhook/
+      Description: Handle Telegram bot webhook updates with X-Telegram-Bot-Api-Secret-Token verification.
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN_PARAM: !Ref TelegramBotTokenParam
+          TELEGRAM_WEBHOOK_SECRET_PARAM: !Ref TelegramWebhookSecretParam
+          TELEGRAM_BOT_USERNAME: !Ref TelegramBotUsername
+          TELEGRAM_LINKS_TABLE: !Ref TelegramLinksTable
+          TELEGRAM_LINK_CODES_TABLE: !Ref TelegramLinkCodesTable
+          RECEIPTS_BUCKET: !Ref ReceiptsBucket
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          BATCHES_TABLE: !Ref BatchesTable
+          BATCH_ITEMS_TABLE: !Ref BatchItemsTable
+          BATCH_QUIET_SECONDS: !Ref BatchQuietSeconds
+          SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
+          TELEGRAM_DELAY_QUEUE_URL: !Ref TelegramDelayQueue
+          CHAT_AGENT_FUNCTION_NAME: !Ref ChatAgentFunction
+          DRAFT_EXPENSES_TABLE: !Ref ExpenseDraftsTable
+          BUDGETS_TABLE: !Ref BudgetsTable
+          TELEGRAM_QA_DAILY_CAP: "50"
+          TELEGRAM_VOICE_DAILY_CAP: "20"
+          LLM_PROVIDER: !Ref LlmProvider
+          GEMINI_MODEL_ID: !Ref GeminiModelId
+          GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadTelegramSsmSecrets
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramBotTokenParam}"
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramWebhookSecretParam}"
+            - Sid: AllowReadWriteDeleteTelegramLinks
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt TelegramLinksTable.Arn
+            - Sid: AllowConsumeTelegramLinkCodes
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt TelegramLinkCodesTable.Arn
+            - Sid: AllowEnqueueTelegramDelayCheck
+              Effect: Allow
+              Action:
+                - sqs:SendMessage
+                - sqs:GetQueueAttributes
+              Resource: !GetAtt TelegramDelayQueue.Arn
+            - Sid: AllowInvokeChatAgentFromTelegram
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !GetAtt ChatAgentFunction.Arn
+            - Sid: AllowManageTelegramDraftsAndBudgets
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ExpenseDraftsTable.Arn
+            - Sid: AllowQueryBudgetsFromTelegram
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt BudgetsTable.Arn
+            - Sid: AllowPutConfirmedDraftExpenseFromTelegram
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt ExpensesTable.Arn
+            - Sid: AllowReadGeminiKeyForTelegramVoice
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GeminiApiKeyParamName}"
+            - Sid: AllowUploadReceiptsToS3Prefix
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${ReceiptsBucket.Arn}/uploads/*"
+            - Sid: AllowCreateReceiptRecord
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt ReceiptsTable.Arn
+            - Sid: AllowQueryExpensesForTelegramSummary
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowQuerySubscriptionsForTelegram
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt SubscriptionsTable.Arn
+            - Sid: AllowQueryWarrantyForTelegram
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt WarrantyItemsTable.Arn
+            - Sid: AllowReadWriteGuidancePrefsForTelegram
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowReadWriteTelegramBatches
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+            - Sid: AllowUndoAutopilotFromTelegram
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource:
+                - !GetAtt AutopilotAuditTable.Arn
+                - !GetAtt ExpensesTable.Arn
+                - !GetAtt CorrectionsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
+      Events:
+        TelegramWebhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /telegram/webhook
+            Method: POST
+            Auth:
+              Authorizer: NONE
+
+  TelegramNotifyDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "receipt-agent-${Environment}-telegram-notify-dlq"
+      MessageRetentionPeriod: 1209600
+
+  TelegramDelayQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "receipt-agent-${Environment}-telegram-delay"
+      DelaySeconds: 90
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 3600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TelegramNotifyDlq.Arn
+        maxReceiveCount: 3
+
+  TelegramNotifyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-telegram-notify"
+      CodeUri: backend/functions/telegram_notify/
+      Description: Send or edit Telegram Bill Cards when pipeline finishes or hits 90s delay.
+      Environment:
+        Variables:
+          TELEGRAM_BOT_TOKEN_PARAM: !Ref TelegramBotTokenParam
+          RECEIPTS_TABLE: !Ref ReceiptsTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          BUDGETS_TABLE: !Ref BudgetsTable
+          WARRANTY_ITEMS_TABLE: !Ref WarrantyItemsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadTelegramBotTokenSsm
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramBotTokenParam}"
+            - Sid: AllowReadUpdateReceiptsForTelegramNotify
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt ReceiptsTable.Arn
+            - Sid: AllowReadExpensesForTelegramCard
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowReadBudgetsAndWarrantyForTelegramCard
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BudgetsTable.Arn
+                - !GetAtt WarrantyItemsTable.Arn
+      Events:
+        DelayQueueTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt TelegramDelayQueue.Arn
+            BatchSize: 5
 
   WarrantyApiFunction:
     Type: AWS::Serverless::Function
@@ -2001,12 +2829,19 @@ Resources:
           INSIGHTS_TABLE: !Ref InsightsTable
           USER_PREFS_TABLE: !Ref UserPrefsTable
           EXPENSES_TABLE: !Ref ExpensesTable
+          BATCHES_TABLE: !Ref BatchesTable
+          BATCH_ITEMS_TABLE: !Ref BatchItemsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
+          BATCH_QUIET_SECONDS: !Ref BatchQuietSeconds
           USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
           WARRANTY_REMINDER_DAYS: !Ref WarrantyReminderDays
           ALERT_PRICE_INCREASE_MIN_INR: !Ref AlertPriceIncreaseMinInr
           SENDER_EMAIL: !Ref SenderEmail
           SES_REGION: !Ref SesRegion
           FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+          ENABLE_TELEGRAM: !Ref EnableTelegram
+          TELEGRAM_LINKS_TABLE: !Ref TelegramLinksTable
+          TELEGRAM_BOT_TOKEN_PARAM: !Ref TelegramBotTokenParam
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -2036,6 +2871,21 @@ Resources:
               Action:
                 - dynamodb:UpdateItem
               Resource: !GetAtt UsageCountersTable.Arn
+            - Sid: AllowReadTelegramLinksForDigest
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub "${TelegramLinksTable.Arn}/index/ByUserId"
+            - Sid: AllowQueryAutopilotAuditForWeeklyDigest
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !GetAtt AutopilotAuditTable.Arn
+            - Sid: AllowReadTelegramBotTokenForDigest
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TelegramBotTokenParam}"
             - Sid: AllowQueryExpensesForOverdueRefunds
               Effect: Allow
               Action:
@@ -2087,6 +2937,9 @@ Resources:
           SENDER_EMAIL: !Ref SenderEmail
           SES_REGION: !Ref SesRegion
           FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+          ENABLE_TELEGRAM: !Ref EnableTelegram
+          TELEGRAM_LINKS_TABLE: !Ref TelegramLinksTable
+          TELEGRAM_BOT_TOKEN_PARAM: !Ref TelegramBotTokenParam
           LLM_PROVIDER: !Ref LlmProvider
           GEMINI_MODEL_ID: !Ref GeminiModelId
           GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
@@ -2128,6 +2981,9 @@ Resources:
                 - !GetAtt WarrantyItemsTable.Arn
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
                 - !GetAtt InsightsTable.Arn
             - Sid: AllowRateLimitOnDemandMonthlySend
               Effect: Allow
@@ -2201,6 +3057,9 @@ Resources:
           SENDER_EMAIL: !Ref SenderEmail
           SES_REGION: !Ref SesRegion
           FRONTEND_BASE_URL: !Ref FrontendBaseUrl
+          ENABLE_TELEGRAM: !Ref EnableTelegram
+          TELEGRAM_LINKS_TABLE: !Ref TelegramLinksTable
+          TELEGRAM_BOT_TOKEN_PARAM: !Ref TelegramBotTokenParam
           LLM_PROVIDER: !Ref LlmProvider
           GEMINI_MODEL_ID: !Ref GeminiModelId
           GEMINI_API_KEY_PARAM: !Ref GeminiApiKeyParamName
@@ -2240,6 +3099,9 @@ Resources:
                 - !GetAtt WarrantyItemsTable.Arn
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
                 - !GetAtt InsightsTable.Arn
             - Sid: AllowRateLimitOnDemandMonthlySend
               Effect: Allow
@@ -2358,6 +3220,9 @@ Resources:
               Resource:
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
             - Sid: AllowManageSubscriptionsForInsights
               Effect: Allow
               Action:
@@ -2826,6 +3691,7 @@ Resources:
         Variables:
           EXPENSES_TABLE: !Ref ExpensesTable
           USER_PREFS_TABLE: !Ref UserPrefsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -2838,11 +3704,19 @@ Resources:
               Effect: Allow
               Action:
                 - dynamodb:PutItem
+                - dynamodb:UpdateItem
                 - dynamodb:Query
               Resource:
                 - !GetAtt ExpensesTable.Arn
                 - !Sub "${ExpensesTable.Arn}/index/ByDupHash"
                 - !Sub "${ExpensesTable.Arn}/index/ByDate"
+                - !Sub "${ExpensesTable.Arn}/index/ByVendorKey"
+            - Sid: AllowWriteAutopilotAudit
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt AutopilotAuditTable.Arn
 
   EnrichFunction:
     Type: AWS::Serverless::Function
@@ -2987,6 +3861,9 @@ Resources:
               Resource:
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
                 - !Sub "${PriceObservationsTable.Arn}/index/ByExpenseId"
             - Sid: AllowIncrementPriceLlmDailyCounter
               Effect: Allow
@@ -3050,6 +3927,9 @@ Resources:
               Resource:
                 - !GetAtt PriceItemsTable.Arn
                 - !GetAtt PriceObservationsTable.Arn
+                - !GetAtt BatchesTable.Arn
+                - !GetAtt BatchItemsTable.Arn
+                - !GetAtt AutopilotAuditTable.Arn
                 - !Sub "${PriceObservationsTable.Arn}/index/ByExpenseId"
       Events:
         ListPriceItems:
@@ -3136,6 +4016,7 @@ Resources:
                   - !GetAtt CreateWarrantyItemsFunction.Arn
                   - !GetAtt RecordPricesFunction.Arn
                   - !GetAtt MarkFailedFunction.Arn
+                  - !GetAtt TelegramNotifyFunction.Arn
               - Sid: AllowUpdateReceiptsTable
                 Effect: Allow
                 Action:
@@ -3178,6 +4059,7 @@ Resources:
         CreateWarrantyItemsFunctionArn: !GetAtt CreateWarrantyItemsFunction.Arn
         RecordPricesFunctionArn: !GetAtt RecordPricesFunction.Arn
         MarkFailedFunctionArn: !GetAtt MarkFailedFunction.Arn
+        TelegramNotifyFunctionArn: !GetAtt TelegramNotifyFunction.Arn
       Role: !GetAtt ProcessReceiptStateMachineRole.Arn
       Tracing:
         Enabled: true
@@ -3187,6 +4069,292 @@ Resources:
         Destinations:
           - CloudWatchLogsLogGroup:
               LogGroupArn: !GetAtt ProcessReceiptLogGroup.Arn
+
+  # ---------------------------------------------------------------------------
+  # Observability: SNS Topic & CloudWatch Alarms
+  # ---------------------------------------------------------------------------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "receipt-agent-${Environment}-alerts"
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  ChatAgentErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "receipt-agent-${Environment}-chat-agent-errors"
+      AlarmDescription: Alert when chat_agent Lambda reports any invocation error.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ChatAgentFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  TelegramWebhookErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "receipt-agent-${Environment}-telegram-webhook-errors"
+      AlarmDescription: Alert when telegram_webhook Lambda reports any invocation error.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TelegramWebhookFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  TelegramNotifyErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "receipt-agent-${Environment}-telegram-notify-errors"
+      AlarmDescription: Alert when telegram_notify Lambda reports any invocation error.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref TelegramNotifyFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  ExtractTextractErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "receipt-agent-${Environment}-extract-textract-errors"
+      AlarmDescription: Alert when extract_textract Lambda reports any invocation error.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ExtractTextractFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  ValidateErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "receipt-agent-${Environment}-validate-errors"
+      AlarmDescription: Alert when validate Lambda reports any invocation error.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ValidateFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  ProcessReceiptFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "receipt-agent-${Environment}-process-receipt-failed"
+      AlarmDescription: Alert when ProcessReceipt Step Functions execution fails.
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref ProcessReceiptStateMachine
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  ReceiptApi5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "receipt-agent-${Environment}-api-5xx"
+      AlarmDescription: Alert when HTTP API returns 5xx server errors.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref ReceiptApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  AutopilotAuditTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "receipt-agent-${Environment}-autopilot-audit"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: !If [EnableDeletionProtection, true, false]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: auditId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: auditId
+          KeyType: RANGE
+
+  AutopilotApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "receipt-agent-${Environment}-autopilot-api"
+      CodeUri: backend/functions/autopilot_api/
+      Description: Autopilot settings, opt-in, activity feed, one-tap undo, and attention inbox APIs.
+      Environment:
+        Variables:
+          USER_PREFS_TABLE: !Ref UserPrefsTable
+          AUTOPILOT_AUDIT_TABLE: !Ref AutopilotAuditTable
+          EXPENSES_TABLE: !Ref ExpensesTable
+          CORRECTIONS_TABLE: !Ref CorrectionsTable
+          USAGE_COUNTERS_TABLE: !Ref UsageCountersTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: AllowReadWriteAutopilotSettings
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UserPrefsTable.Arn
+            - Sid: AllowReadWriteAutopilotAudit
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource: !GetAtt AutopilotAuditTable.Arn
+            - Sid: AllowManageExpensesForAutopilotUndoAndInbox
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+              Resource:
+                - !GetAtt ExpensesTable.Arn
+                - !Sub "${ExpensesTable.Arn}/index/ByDate"
+            - Sid: AllowRestoreCorrectionsOnUndo
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt CorrectionsTable.Arn
+            - Sid: AllowReEvaluateRateLimitCounter
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt UsageCountersTable.Arn
+      Events:
+        GetAutopilotSettings:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/settings
+            Method: GET
+        PutAutopilotSettings:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/settings
+            Method: PUT
+        PostAutopilotOptIn:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/opt-in
+            Method: POST
+        GetAutopilotActivity:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/activity
+            Method: GET
+        PostAutopilotUndo:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/undo/{auditId}
+            Method: POST
+        GetAutopilotAttention:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/attention
+            Method: GET
+        PostAutopilotAttentionBulk:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/attention/bulk
+            Method: POST
+        PostAutopilotReEvaluate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/re-evaluate
+            Method: POST
+        PostAutopilotVerifyGstin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/verify-gstin/{expenseId}
+            Method: POST
+        PostAutopilotReCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ReceiptApi
+            Path: /autopilot/re-check/{expenseId}
+            Method: POST
 
 Outputs:
   ApiUrl:

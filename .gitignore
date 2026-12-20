@@ -15,6 +15,9 @@ backend/layers/strands/python/
 # Frontend / Node
 frontend/node_modules/
 frontend/dist/
+dist/
+dist.zip
+frontend/dist.zip
 frontend/.env
 frontend/.env.local
 
@@ -26,9 +29,30 @@ frontend/.env.local
 
 # QA screenshots (never commit personal data or screenshots)
 docs/qa/screenshots/
+docs/qa-shots/
+sample-data/qa-test/
 
 # OS / IDE
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+
+# Env variants (you currently only have .env and .env.local)
+.env.*
+!.env.example
+frontend/.env.*
+!frontend/.env.example
+
+# Python coverage & logs
+coverage.xml
+htmlcov/
+*.log
+
+# Node / Frontend (if anything runs from root or logs errors)
+node_modules/
+npm-debug.log*
+
+# AWS / Local config (optional — only add samconfig.toml if it has your account ID or emails you want to keep private)
+# samconfig.toml
+*.credentials

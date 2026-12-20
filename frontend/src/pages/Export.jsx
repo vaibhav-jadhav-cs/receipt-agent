@@ -131,14 +131,28 @@ export default function Export({ onOpenMissingBreakup }) {
     if (pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
     }
+    const startedMs = Date.now();
     const tick = async () => {
+      if (Date.now() - startedMs > 120000) {
+        setPackError("Accountant Pack took longer than 2 minutes. Please retry.");
+        setPackBusy(false);
+        return;
+      }
       try {
         const res = await getExportJobStatus(jobId);
         const job = res?.job;
-        if (!job) return;
+        if (!job) {
+          setPackError("Could not read Accountant Pack status. Please retry.");
+          setPackBusy(false);
+          return;
+        }
         setPackJob(job);
         if (job.status === "QUEUED" || job.status === "RUNNING") {
           pollTimerRef.current = setTimeout(tick, 2000);
+        } else if (job.status === "FAILED") {
+          const meaning = PACK_ERROR_MEANINGS[job.errorCode];
+          setPackError(meaning || job.step || "Accountant Pack generation failed.");
+          setPackBusy(false);
         } else {
           setPackBusy(false);
         }
@@ -151,8 +165,9 @@ export default function Export({ onOpenMissingBreakup }) {
   }, []);
 
   async function handleStartAccountantPack(e) {
-    e.preventDefault();
+    if (e && e.preventDefault) e.preventDefault();
     setPackError("");
+    setPackJob(null);
     setPackBusy(true);
     try {
       const res = await createAccountantPackJob({
@@ -164,6 +179,7 @@ export default function Export({ onOpenMissingBreakup }) {
         setPackJob(res.job);
         pollJobUntilDone(res.job.jobId);
       } else {
+        setPackError("Pack request did not return a job. Please retry.");
         setPackBusy(false);
       }
     } catch (err) {
@@ -203,23 +219,22 @@ export default function Export({ onOpenMissingBreakup }) {
     }
   }
 
-  async function handleDownload(event) {
-    event.preventDefault();
+  async function runExportDownload({ fmt, from, to, status }) {
     setError("");
     setDownloading(true);
     setLinkExpired(false);
     try {
       const res = await createExport({
-        format,
-        from: fromDate,
-        to: toDate,
-        status: statusFilter,
+        format: fmt,
+        from,
+        to,
+        status,
       });
       setExportResult(res);
       if (res.downloadUrl) {
         const anchor = document.createElement("a");
         anchor.href = res.downloadUrl;
-        anchor.download = res.fileName || `receipts_${fromDate}_${toDate}.${format}`;
+        anchor.download = res.fileName || `receipts_${from}_${to}.${fmt}`;
         anchor.rel = "noopener noreferrer";
         document.body.appendChild(anchor);
         anchor.click();
@@ -232,9 +247,20 @@ export default function Export({ onOpenMissingBreakup }) {
     }
   }
 
+  async function handleDownload(event) {
+    if (event && event.preventDefault) event.preventDefault();
+    await runExportDownload({
+      fmt: format,
+      from: fromDate,
+      to: toDate,
+      status: statusFilter,
+    });
+  }
+
   const unreviewedExcluded = preview?.excludedNeedsReviewCount || 0;
   const unconfirmedExcluded = preview?.excludedNotConfirmedCount || 0;
   const missingBreakupCount = preview?.missingTaxBreakupCount || 0;
+  const readiness = preview?.filingReadiness || null;
   const isEmpty = Boolean(preview && preview.expenseCount === 0);
 
   return (
@@ -268,6 +294,106 @@ export default function Export({ onOpenMissingBreakup }) {
         </div>
       )}
 
+      <div className="kpi-grid" style={{ margin: "1rem 0" }}>
+        <div className="card" style={{ border: "2px solid var(--primary, #4f46e5)" }}>
+          <strong>Download CA Filing Pack (Excel + Bills ZIP)</strong>
+          <p className="muted" style={{ fontSize: "0.86rem", margin: "0.35rem 0 0.5rem" }}>
+            CA_Pack_{packMonth}.zip: 6-sheet CA Excel (Summary, Purchase_Register_GSTR2B, Expenses_NonStock, Credit_Debit_Notes, GSTR3B_Summary, HSN_Summary), renamed bills, Tally CSV &amp; README_FOR_CA.txt.
+          </p>
+          {preview && (
+            <p className="muted" style={{ fontSize: "0.82rem", margin: "0 0 0.65rem" }}>
+              {unreviewedExcluded} bill{unreviewedExcluded === 1 ? "" : "s"} need checking
+              {readiness
+                ? ` · Missing GSTIN: ${readiness.missingGstinCount || 0} · Missing Inv No: ${readiness.missingInvoiceNumberCount || 0} · Credit bills: ${readiness.creditBillsCount || 0}`
+                : ""}
+            </p>
+          )}
+          <button type="button" className="btn btn-primary btn-sm" disabled={packBusy} onClick={handleStartAccountantPack}>
+            {packBusy ? `Preparing... ${packJob?.progress ?? 0}%` : "Prepare"}
+          </button>
+          {packJob?.status === "DONE" && packJob?.downloadUrl && (
+            <div style={{ marginTop: "0.5rem" }}>
+              <a className="btn btn-secondary btn-sm" href={packJob.downloadUrl} download={packJob.resultFileName || `CA_Pack_${packMonth}.zip`} rel="noopener noreferrer">
+                Ready: Download ZIP
+              </a>
+            </div>
+          )}
+          {packError && (
+            <div style={{ marginTop: "0.5rem", fontSize: "0.82rem", color: "var(--danger, #b91c1c)" }} role="alert">
+              <div>{packError}</div>
+              <button type="button" className="btn btn-secondary btn-sm" style={{ marginTop: "0.35rem" }} onClick={handleStartAccountantPack}>
+                Retry
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="card">
+          <strong>Excel for this month</strong>
+          <p className="muted" style={{ fontSize: "0.86rem", margin: "0.35rem 0 0.75rem" }}>
+            6-sheet CA workbook (.xlsx): Summary, Purchase_Register_GSTR2B, Expenses_NonStock, Credit_Debit_Notes, GSTR3B_Summary &amp; HSN_Summary.
+          </p>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={downloading}
+            onClick={() => {
+              const range = getPresetDates("this_month");
+              setFormat("xlsx");
+              setPreset("this_month");
+              setFromDate(range.from);
+              setToDate(range.to);
+              runExportDownload({ fmt: "xlsx", from: range.from, to: range.to, status: statusFilter });
+            }}
+          >
+            {downloading ? "Preparing..." : "Prepare"}
+          </button>
+          {exportResult?.format === "xlsx" && exportResult?.downloadUrl && !linkExpired && (
+            <div style={{ marginTop: "0.5rem" }}>
+              <a className="btn btn-secondary btn-sm" href={exportResult.downloadUrl} download={exportResult.fileName || "receipts.xlsx"} rel="noopener noreferrer">
+                Ready: Download XLSX
+              </a>
+            </div>
+          )}
+          {error && (
+            <div style={{ marginTop: "0.5rem", fontSize: "0.82rem", color: "var(--danger, #b91c1c)" }} role="alert">
+              <div>{error}</div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ marginTop: "0.35rem" }}
+                onClick={() => {
+                  const range = getPresetDates("this_month");
+                  runExportDownload({ fmt: "xlsx", from: range.from, to: range.to, status: statusFilter });
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="card">
+          <strong>CSV or custom range</strong>
+          <p className="muted" style={{ fontSize: "0.86rem", margin: "0.35rem 0 0.75rem" }}>
+            Pick custom dates or CSV format in options below.
+          </p>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={downloading}
+            onClick={(e) => {
+              setFormat("csv");
+              handleDownload(e);
+            }}
+          >
+            {downloading ? "Preparing..." : "Prepare"}
+          </button>
+        </div>
+      </div>
+
+      <details style={{ marginBottom: "1rem" }}>
+        <summary style={{ cursor: "pointer", fontWeight: 500, marginBottom: "0.75rem" }}>
+          Custom date range &amp; options
+        </summary>
       <form onSubmit={handleDownload} className="form-stack">
         <div className="form-three-col">
           <div className="field">
@@ -411,6 +537,20 @@ export default function Export({ onOpenMissingBreakup }) {
                   )}
                 </div>
               </div>
+
+              {readiness && (
+                <div className="kpi-card">
+                  <div className="kpi-label">Filing Readiness</div>
+                  <div className="kpi-value">
+                    {(readiness.missingGstinCount || 0) + (readiness.missingInvoiceNumberCount || 0)} warning(s)
+                  </div>
+                  <div className="kpi-sub">
+                    Missing GSTIN: {readiness.missingGstinCount || 0} · Missing Inv No:{" "}
+                    {readiness.missingInvoiceNumberCount || 0} · Missing HSN: {readiness.missingHsnCount || 0} · Credit
+                    bills: {readiness.creditBillsCount || 0}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -438,6 +578,7 @@ export default function Export({ onOpenMissingBreakup }) {
           )}
         </div>
       </form>
+      </details>
 
       {linkExpired && (
         <div className="alert alert-warning" role="status" style={{ marginTop: "1rem" }}>
@@ -451,10 +592,11 @@ export default function Export({ onOpenMissingBreakup }) {
       <div className="card" style={{ background: "#f8fafc" }}>
         <div className="section-header" style={{ marginBottom: "0.5rem" }}>
           <div>
-            <h3 style={{ margin: 0 }}>Accountant Pack (ZIP)</h3>
+            <h3 style={{ margin: 0 }}>Download CA Filing Pack (Excel + Bills ZIP)</h3>
             <p className="muted" style={{ margin: 0 }}>
-              Bundles <code>Summary.pdf</code>, <code>GST_register.xlsx</code>, <code>index.csv</code>,{" "}
-              <code>README.txt</code>, and original uploaded receipt files into one ZIP.
+              Bundles <code>01_CA_Workbook/CA_Pack_{packMonth}.xlsx</code>, renamed bills in{" "}
+              <code>02_Purchase_Bills/</code> &amp; <code>03_Expense_Bills/</code>,{" "}
+              <code>04_CSV_Tally_Import/Purchase_Register_GSTR2B.csv</code>, and <code>README_FOR_CA.txt</code>.
             </p>
           </div>
         </div>

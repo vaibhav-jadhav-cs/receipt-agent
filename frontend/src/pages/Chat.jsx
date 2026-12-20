@@ -12,6 +12,7 @@ import {
 } from "../api/client";
 import AccessibleChart from "../components/AccessibleChart";
 import Logo from "../components/Logo";
+import { SkeletonCard } from "../components/Skeleton";
 import {
   CHAT_SUGGESTIONS,
   CURRENCY_OPTIONS,
@@ -411,6 +412,56 @@ function DraftArtifactCard({
   );
 }
 
+function renderInlineMarkdown(line, keyPrefix) {
+  const parts = String(line || "").split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={`${keyPrefix}-b-${idx}`}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return <code key={`${keyPrefix}-c-${idx}`}>{part.slice(1, -1)}</code>;
+    }
+    return part;
+  });
+}
+
+function renderSafeMarkdown(text) {
+  const lines = String(text || "").split("\n");
+  const blocks = [];
+  let listItems = [];
+
+  const flushList = (key) => {
+    if (listItems.length > 0) {
+      blocks.push(
+        <ul key={key} style={{ margin: "0.35rem 0", paddingLeft: "1.2rem" }}>
+          {listItems}
+        </ul>
+      );
+      listItems = [];
+    }
+  };
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      listItems.push(
+        <li key={`li-${idx}`}>{renderInlineMarkdown(trimmed.slice(2), `li-${idx}`)}</li>
+      );
+    } else {
+      flushList(`ul-${idx}`);
+      if (trimmed === "") {
+        blocks.push(<div key={`sp-${idx}`} style={{ height: "0.4rem" }} />);
+      } else {
+        blocks.push(
+          <div key={`p-${idx}`}>{renderInlineMarkdown(rawLine, `p-${idx}`)}</div>
+        );
+      }
+    }
+  });
+  flushList("ul-end");
+  return blocks;
+}
+
 export default function Chat({ onOpenReceipt }) {
   const [sessionId, setSessionId] = useState(() => localStorage.getItem(SESSION_STORAGE_KEY) || "");
   const [messages, setMessages] = useState([]);
@@ -470,6 +521,11 @@ export default function Chat({ onOpenReceipt }) {
 
   useEffect(() => {
     let active = true;
+    const timeoutId = sessionId
+      ? setTimeout(() => {
+          if (active) setLoadingSession(false);
+        }, 5000)
+      : null;
     async function loadHistory() {
       if (!sessionId) return;
       setLoadingSession(true);
@@ -491,6 +547,7 @@ export default function Chat({ onOpenReceipt }) {
     loadHistory();
     return () => {
       active = false;
+      if (timeoutId) clearTimeout(timeoutId);
     };
   }, [sessionId]);
 
@@ -673,45 +730,42 @@ export default function Chat({ onOpenReceipt }) {
   return (
     <section className="card">
       <div className="section-header">
-        <div>
-          <h2>Ask Receipt Agent</h2>
-          <p className="muted">
-            Natural-language spend Q&amp;A and guided expense drafts backed by deterministic queries (max 6 tool calls).
-          </p>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
+          <h2 style={{ margin: 0 }}>Assistant</h2>
+          <span
+            aria-label={health?.status === "ok" ? "Assistant online" : "Assistant status"}
+            title={health?.status === "ok" ? "Connected" : "Checking status"}
+            style={{
+              width: 10,
+              height: 10,
+              borderRadius: "50%",
+              display: "inline-block",
+              background: health?.status === "ok" ? "var(--success, #15803D)" : "var(--warning, #B45309)",
+            }}
+          />
+          {health && health.status !== "ok" && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={handleCheckConnection} disabled={checkingHealth}>
+              Retry
+            </button>
+          )}
         </div>
         <div className="button-row" style={{ flexWrap: "wrap", alignItems: "center" }}>
-          {health && (
-            <span
-              className={`badge ${health.status === "ok" ? "status-confirmed" : "status-needs_review"}`}
-              title={`Provider: ${health.llmProvider || "unknown"}${health.modelId ? ` (${health.modelId})` : ""}`}
+          {openDrafts.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setShowDraftsPanel((v) => !v)}
             >
-              {health.status === "ok"
-                ? `Connected (${health.llmProvider})`
-                : `Degraded (${health.llmProvider || "config"})`}
-            </span>
+              Drafts ({openDrafts.length})
+            </button>
           )}
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={checkingHealth}
-            onClick={handleCheckConnection}
-          >
-            {checkingHealth ? "Checking..." : "Check Connection"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => setShowDraftsPanel((v) => !v)}
-          >
-            Open Drafts ({openDrafts.length})
-          </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             disabled={sending || (messages.length === 0 && !sessionId)}
             onClick={handleClearConversation}
           >
-            Clear Conversation
+            New chat
           </button>
         </div>
       </div>
@@ -804,7 +858,7 @@ export default function Chat({ onOpenReceipt }) {
 
       <div className="chat-log" role="log" aria-live="polite" aria-label="Chat conversation">
         {loadingSession && messages.length === 0 ? (
-          <p className="muted">Loading previous conversation...</p>
+          <SkeletonCard lines={3} />
         ) : messages.length === 0 ? (
           <p className="muted">
             Ask a question above, tap a suggestion chip, or speak/type an expense draft.
@@ -827,7 +881,9 @@ export default function Chat({ onOpenReceipt }) {
                     </span>
                   )}
                 </div>
-                <div className="chat-text">{msg.content}</div>
+                <div className="chat-text">
+                  {msg.role === "assistant" ? renderSafeMarkdown(msg.content) : msg.content}
+                </div>
 
                 {msg.role === "assistant" && filterChips.length > 0 && (
                   <div className="filter-chip-row" aria-label="Filters used">

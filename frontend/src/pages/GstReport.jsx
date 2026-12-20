@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { getAnalyticsGst } from "../api/client";
+import { getAnalyticsGst, verifyExpenseGstin } from "../api/client";
 
 function currentIstYearMonth() {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -156,11 +156,55 @@ export default function GstReport({ onOpenReview, onSelectReceipt }) {
               </div>
             ))}
             <div className="kpi-card">
-              <div className="kpi-label">Bills Missing GSTIN</div>
-              <div className="kpi-value">{report.missingGstinExpenses?.length || 0}</div>
-              <div className="kpi-sub">Period: {report.period.from} to {report.period.to}</div>
+              <div className="kpi-label">Filing Readiness Warnings</div>
+              <div className="kpi-value">
+                {(report.filingReadiness?.missingGstinCount ?? report.missingGstinExpenses?.length ?? 0) +
+                  (report.filingReadiness?.missingInvoiceNumberCount ?? 0)}
+              </div>
+              <div className="kpi-sub">
+                Missing GSTIN: {report.filingReadiness?.missingGstinCount ?? report.missingGstinExpenses?.length ?? 0} · Missing Inv No: {report.filingReadiness?.missingInvoiceNumberCount ?? 0} · Credit bills: {report.filingReadiness?.creditBillsCount ?? 0}
+                {(report.filingReadiness?.unpaidOver150DaysCount ?? 0) > 0
+                  ? ` · 150+ days unpaid: ${report.filingReadiness.unpaidOver150DaysCount}`
+                  : ""}
+              </div>
             </div>
           </div>
+
+          {(report.bySlab || []).length > 0 && (
+            <>
+              <h3>Tax by GST Slab</h3>
+              <div className="table-wrap" style={{ marginBottom: "1.5rem" }}>
+                <table className="receipts-table">
+                  <thead>
+                    <tr>
+                      <th>Rate</th>
+                      <th>Bills/Slabs</th>
+                      <th>Taxable</th>
+                      <th>CGST</th>
+                      <th>SGST</th>
+                      <th>IGST</th>
+                      <th>Cess</th>
+                      <th>Total Tax</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.bySlab.map((row, idx) => (
+                      <tr key={`${row.currency}-${row.rate}-${idx}`}>
+                        <td><strong>{row.rate}</strong></td>
+                        <td>{row.expenseCount}</td>
+                        <td>{row.currency} {row.taxableValue}</td>
+                        <td>{row.currency} {row.cgst}</td>
+                        <td>{row.currency} {row.sgst}</td>
+                        <td>{row.currency} {row.igst}</td>
+                        <td>{row.currency} {row.cess}</td>
+                        <td><strong>{row.currency} {row.totalTax}</strong></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
 
           <h3>Tax by Vendor</h3>
           {(report.byVendor || []).length === 0 ? (
@@ -254,6 +298,48 @@ export default function GstReport({ onOpenReview, onSelectReceipt }) {
               </table>
             </div>
           )}
+          <div style={{ marginTop: "1.5rem" }}>
+            <h3>Needs checking ({report.needsCheckingGstinExpenses?.length || 0})</h3>
+            {(report.needsCheckingGstinExpenses || []).length === 0 ? (
+              <p className="muted">No GSTIN checksum warnings in this period.</p>
+            ) : (
+              <div className="table-wrap">
+                <table className="receipts-table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Vendor</th>
+                      <th>GSTIN</th>
+                      <th>Warning</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.needsCheckingGstinExpenses.map((exp) => (
+                      <tr key={exp.expenseId}>
+                        <td>{exp.invoiceDate || "—"}</td>
+                        <td>{exp.vendorName}</td>
+                        <td><code>{exp.gstin}</code></td>
+                        <td>{exp.warning}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={async () => {
+                              await verifyExpenseGstin(exp.expenseId);
+                              await loadGst();
+                            }}
+                          >
+                            Mark as verified
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </>
       )}
     </section>
